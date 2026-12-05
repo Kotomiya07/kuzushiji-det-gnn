@@ -9,7 +9,7 @@ from kuzushiji_det_gnn.data.targets import build_centernet_targets_gpu
 
 
 def centernet_focal_loss(pred_logits: torch.Tensor, gt_hm: torch.Tensor) -> torch.Tensor:
-    """Modified penalty-reduced Focal Loss (alpha=2, beta=4) computed in fp32 for bf16 safety."""
+    """Modified penalty-reduced Focal Loss (alpha=2, beta=4) in fp32 for bf16 safety."""
     logits = pred_logits.float()
     gt = gt_hm.float()
     prob = torch.sigmoid(logits).clamp(1e-6, 1.0 - 1e-6)
@@ -28,13 +28,13 @@ def centernet_focal_loss(pred_logits: torch.Tensor, gt_hm: torch.Tensor) -> torc
 def _gather_at_indices(feat_map: torch.Tensor, center_ind: torch.Tensor) -> torch.Tensor:
     """Gather (B, C, H, W) at flattened spatial indices (B, N) -> (B, N, C)."""
     bsz, ch, _, _ = feat_map.shape
-    flat = feat_map.view(bsz, ch, -1).permute(0, 2, 1)  # (B, H*W, C)
+    flat = feat_map.view(bsz, ch, -1).permute(0, 2, 1)
     idx = center_ind.unsqueeze(-1).expand(-1, -1, ch)
     return torch.gather(flat, 1, idx)
 
 
 class KuzushijiMultiTaskLoss(nn.Module):
-    """Joint multi-task loss for CenterNet-P2 + Stage-2 Char GNN + Stage-3 Column Transformer."""
+    """Zero-sync multi-task loss (zero `.any()` / `.item()` GPU->CPU stalls)."""
 
     def __init__(self, weights: LossWeights | None = None, stride: int = 4) -> None:
         super().__init__()
@@ -55,37 +55,33 @@ class KuzushijiMultiTaskLoss(nn.Module):
         bboxes = batch["bboxes"]
         char_mask = batch["char_mask"]
 
-        # 1. Detection losses (vectorized GPU target generation)
+        # 1. Detection losses (fully branchless, zero GPU->CPU sync)
         det_tgts = build_centernet_targets_gpu(bboxes, char_mask, fh, fw, stride=self.stride)
         l_hm = centernet_focal_loss(hm_logits, det_tgts["heatmap"])
 
         num_chars = char_mask.float().sum().clamp(min=1.0)
-        if char_mask.any():
-            pred_wh_at = _gather_at_indices(pred_wh.float(), det_tgts["center_ind"])
-            pred_off_at = _gather_at_indices(pred_off.float(), det_tgts["center_ind"])
-            mask_f = char_mask.unsqueeze(-1).float()
-            l_wh = (F.l1_loss(pred_wh_at, det_tgts["wh_target"], reduction="none") * mask_f).sum() / (num_chars * 2.0)
-            l_off = (F.l1_loss(pred_off_at, det_tgts["off_target"], reduction="none") * mask_f).sum() / (num_chars * 2.0)
-        else:
-            l_wh = hm_logits.new_zeros(())
-            l_off = hm_logits.new_zeros(())
+        pred_wh_at = _gather_at_indices(pred_wh.float(), det_tgts["center_ind"])
+        pred_off_at = _gather_at_indices(pred_off.float(), det_tgts["center_ind"])
+        mask_f = char_mask.unsqueeze(-1).float()
+        l_wh = (F.l1_loss(pred_wh_at, det_tgts["wh_target"], reduction="none") * mask_f).sum() / (num_chars * 2.0)
+        l_off = (F.l1_loss(pred_off_at, det_tgts["off_target"], reduction="none") * mask_f).sum() / (num_chars * 2.0)
 
         zero = hm_logits.new_zeros(())
         l_char_next = zero
         l_char_role = zero
         l_col_next = zero
+        l_col_pair = zero
         l_seg = zero
 
-        if compute_gnn_loss and "next_logits" in outputs and char_mask.any():
-            # 2. Stage-2 Char Next-Pointer loss (K neighbors + index K = END_OF_COL)
+        if compute_gnn_loss and "next_logits" in outputs:
+            # 2. Stage-2 Char Next-Pointer loss (branchless)
             next_logits = outputs["next_logits"].float()  # (B, N, K+1)
-            knn_idx = outputs["knn_idx"]  # (B, N, K)
-            knn_valid = outputs["knn_valid"]  # (B, N, K)
-            gt_next = batch["char_next"]  # (B, N) in {-1, 0..N-1}
+            knn_idx = outputs["knn_idx"]
+            knn_valid = outputs["knn_valid"]
+            gt_next = batch["char_next"]
             bsz, n_max, k = knn_idx.shape
 
-            # Match gt_next against the K neighbors; -1 maps to class K (END_OF_COL)
-            matches = (knn_idx == gt_next.unsqueeze(-1)) & knn_valid  # (B, N, K)
+            matches = (knn_idx == gt_next.unsqueeze(-1)) & knn_valid
             has_match = matches.any(dim=-1)
             matched_pos = matches.float().argmax(dim=-1)
 
@@ -94,45 +90,33 @@ class KuzushijiMultiTaskLoss(nn.Module):
             target_cls = torch.where(is_eoc, torch.full_like(target_cls, k), target_cls)
             target_cls = torch.where(has_match & char_mask & (~is_eoc), matched_pos, target_cls)
 
-            # Weight pseudo-column pages by col_weight (e.g., 0.5x vs 1.0x for exact columns)
             per_char_ce = F.cross_entropy(
                 next_logits.reshape(-1, k + 1),
                 target_cls.reshape(-1),
                 ignore_index=-100,
                 reduction="none",
             ).view(bsz, n_max)
-            valid_next = target_cls != -100
-            if valid_next.any():
-                cw = batch["col_weight"].unsqueeze(-1).expand_as(per_char_ce)
-                l_char_next = (per_char_ce * cw * valid_next.float()).sum() / (cw * valid_next.float()).sum().clamp(min=1.0)
+            valid_next_f = (target_cls != -100).float()
+            cw = batch["col_weight"].unsqueeze(-1).expand_as(per_char_ce)
+            l_char_next = (per_char_ce * cw * valid_next_f).sum() / (cw * valid_next_f).sum().clamp(min=1.0)
 
-            # 3. Stage-2 Char Role auxiliary loss
+            # 3. Stage-2 Char Role auxiliary loss (branchless)
             role_logits = outputs["role_logits"].float()
             gt_role = batch["char_role"]
             valid_role = (gt_role != -100) & char_mask
-            if valid_role.any():
-                l_char_role = F.cross_entropy(
-                    role_logits.reshape(-1, 4),
-                    torch.where(valid_role, gt_role, torch.full_like(gt_role, -100)).reshape(-1),
-                    ignore_index=-100,
-                )
+            role_tgt = torch.where(valid_role, gt_role, torch.full_like(gt_role, -100))
+            per_role_ce = F.cross_entropy(
+                role_logits.reshape(-1, 4),
+                role_tgt.reshape(-1),
+                ignore_index=-100,
+                reduction="none",
+            ).view(bsz, n_max)
+            l_char_role = (per_role_ce * valid_role.float()).sum() / valid_role.float().sum().clamp(min=1.0)
 
-            # 4. Stage-3 Column Next-Pointer loss (reading order: BOS -> 0 -> 1 -> ... -> M-1 -> EOS)
+            # 4. Stage-3 Column Next-Pointer loss using CPU-precomputed `col_targets` (zero sync!)
             col_trans_logits = outputs["col_trans_logits"].float()  # (B, M+1, M+1)
-            col_mask = batch["col_mask"]  # (B, M)
-            m_max = col_mask.shape[1]
-
-            col_targets = torch.full((bsz, m_max + 1), -100, device=col_trans_logits.device, dtype=torch.long)
-            for b in range(bsz):
-                m_b = int(col_mask[b].sum().item())
-                if m_b == 0:
-                    continue
-                # BOS (row 0) -> col 0
-                col_targets[b, 0] = 0
-                # col c (row c+1) -> col c+1 for c < m_b - 1, and col m_b-1 -> EOS (target m_max)
-                for c in range(m_b - 1):
-                    col_targets[b, c + 1] = c + 1
-                col_targets[b, m_b] = m_max
+            col_targets = batch["col_targets"]  # (B, M+1)
+            m_max = batch["col_mask"].shape[1]
 
             per_col_ce = F.cross_entropy(
                 col_trans_logits.reshape(-1, m_max + 1),
@@ -140,31 +124,41 @@ class KuzushijiMultiTaskLoss(nn.Module):
                 ignore_index=-100,
                 reduction="none",
             ).view(bsz, m_max + 1)
-            valid_col_t = col_targets != -100
-            if valid_col_t.any():
-                cw_col = batch["col_weight"].unsqueeze(-1).expand_as(per_col_ce)
-                l_col_next = (per_col_ce * cw_col * valid_col_t.float()).sum() / (
-                    cw_col * valid_col_t.float()
-                ).sum().clamp(min=1.0)
+            valid_col_t_f = (col_targets != -100).float()
+            cw_col = batch["col_weight"].unsqueeze(-1).expand_as(per_col_ce)
+            l_col_next = (per_col_ce * cw_col * valid_col_t_f).sum() / (cw_col * valid_col_t_f).sum().clamp(min=1.0)
 
-            # 5. Stage-3 Same-Segment auxiliary loss (masked to pages with `segments`)
+            # 5. Stage-3 Antisymmetric Global Pairwise Ordering loss (sumi-ocr OrderNet style)
+            col_mask = batch["col_mask"]
+            col_rank = batch["col_rank"]  # (B, M), -1 for padding
+            eye = torch.eye(m_max, device=col_trans_logits.device, dtype=torch.bool).unsqueeze(0)
+            pair_valid = (
+                col_mask[:, :, None]
+                & col_mask[:, None, :]
+                & (~eye)
+                & (col_rank[:, :, None] >= 0)
+                & (col_rank[:, None, :] >= 0)
+            )
+            if "col_order_a" in outputs:
+                col_order_a = outputs["col_order_a"].float()
+                target_a = (col_rank[:, :, None] < col_rank[:, None, :]).float()
+                pair_bce = F.binary_cross_entropy_with_logits(col_order_a, target_a, reduction="none")
+                cw_pair = batch["col_weight"][:, None, None].expand_as(pair_bce) * pair_valid.float()
+                l_col_pair = (pair_bce * cw_pair).sum() / cw_pair.sum().clamp(min=1.0)
+
+            # 6. Stage-3 Symmetric Same-Segment auxiliary loss (masked, branchless)
             has_segs = batch["has_segs"]
-            if has_segs.any():
-                seg_logits = outputs["seg_logits"].float()  # (B, M, M)
-                col_seg_id = batch["col_seg_id"]  # (B, M)
-                valid_pair = (
-                    has_segs[:, None, None]
-                    & col_mask[:, :, None]
-                    & col_mask[:, None, :]
-                    & (col_seg_id[:, :, None] >= 0)
-                    & (col_seg_id[:, None, :] >= 0)
-                )
-                eye = torch.eye(m_max, device=seg_logits.device, dtype=torch.bool).unsqueeze(0)
-                valid_pair = valid_pair & (~eye)
-                if valid_pair.any():
-                    same_seg = (col_seg_id[:, :, None] == col_seg_id[:, None, :]).float()
-                    bce = F.binary_cross_entropy_with_logits(seg_logits, same_seg, reduction="none")
-                    l_seg = (bce * valid_pair.float()).sum() / valid_pair.float().sum().clamp(min=1.0)
+            col_seg_id = batch["col_seg_id"]
+            seg_logits = outputs["seg_logits"].float()
+            seg_valid = (
+                has_segs[:, None, None]
+                & pair_valid
+                & (col_seg_id[:, :, None] >= 0)
+                & (col_seg_id[:, None, :] >= 0)
+            )
+            same_seg = (col_seg_id[:, :, None] == col_seg_id[:, None, :]).float()
+            seg_bce = F.binary_cross_entropy_with_logits(seg_logits, same_seg, reduction="none")
+            l_seg = (seg_bce * seg_valid.float()).sum() / seg_valid.float().sum().clamp(min=1.0)
 
         total = (
             self.w.det_hm * l_hm
@@ -173,6 +167,7 @@ class KuzushijiMultiTaskLoss(nn.Module):
             + self.w.char_next * l_char_next
             + self.w.char_role * l_char_role
             + self.w.col_next * l_col_next
+            + self.w.col_pair_order * l_col_pair
             + self.w.seg_pair * l_seg
         )
 
@@ -184,5 +179,6 @@ class KuzushijiMultiTaskLoss(nn.Module):
             "loss_char_next": l_char_next.detach(),
             "loss_char_role": l_char_role.detach(),
             "loss_col_next": l_col_next.detach(),
+            "loss_col_pair": l_col_pair.detach(),
             "loss_seg": l_seg.detach(),
         }

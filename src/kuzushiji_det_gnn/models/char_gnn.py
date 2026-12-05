@@ -10,9 +10,23 @@ import torch.nn.functional as F
 def sincos_box_encoding(norm_boxes: torch.Tensor, num_freqs: int = 8) -> torch.Tensor:
     """Sinusoidal encoding of normalized [cx, cy, w, h] -> (..., 4 * 2 * num_freqs)."""
     freqs = (2.0 ** torch.arange(num_freqs, device=norm_boxes.device, dtype=norm_boxes.dtype)) * math.pi
-    # norm_boxes: (..., 4) -> (..., 4, num_freqs)
     angles = norm_boxes.unsqueeze(-1) * freqs
     return torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1).flatten(-2)
+
+
+def _branchless_char_scale(
+    bboxes: torch.Tensor,
+    char_mask: torch.Tensor,
+    char_med_size: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return per-page (scale_w, scale_h) of shape (B, 1) with ZERO GPU->CPU syncs."""
+    if char_med_size is not None:
+        return char_med_size[:, 0:1].clamp(min=1.0), char_med_size[:, 1:2].clamp(min=1.0)
+    mask_f = char_mask.float()
+    denom = mask_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+    mean_w = ((bboxes[..., 2].clamp(min=1.0) * mask_f).sum(dim=1, keepdim=True) / denom).clamp(min=1.0)
+    mean_h = ((bboxes[..., 3].clamp(min=1.0) * mask_f).sum(dim=1, keepdim=True) / denom).clamp(min=1.0)
+    return mean_w, mean_h
 
 
 @torch.no_grad()
@@ -21,20 +35,9 @@ def build_knn_graph_gpu(
     char_mask: torch.Tensor,
     img_sizes: torch.Tensor,
     k: int = 12,
+    char_med_size: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """100% vectorized GPU k-NN graph builder for fixed-K dense GATv2.
-
-    Args:
-        bboxes: (B, N, 4) [x_min, y_min, w, h]
-        char_mask: (B, N) bool
-        img_sizes: (B, 2) [W, H]
-        k: number of spatial nearest neighbors (k=12 covers 99.85% within-col edges)
-
-    Returns:
-        knn_idx: (B, N, K) long neighbor indices
-        knn_valid: (B, N, K) bool mask of valid neighbor edges
-        edge_attr: (B, N, K, 10) float32 geometric edge features
-    """
+    """100% vectorized, zero-sync GPU k-NN graph builder for fixed-K dense GATv2."""
     bsz, n_max, _ = bboxes.shape
     device = bboxes.device
 
@@ -43,21 +46,13 @@ def build_knn_graph_gpu(
     bw = bboxes[..., 2].clamp(min=1.0)
     bh = bboxes[..., 3].clamp(min=1.0)
 
-    # Robust per-page median char width/height (fallback to 1.0 on empty pages)
-    med_w = torch.ones((bsz, 1), device=device, dtype=torch.float32)
-    med_h = torch.ones((bsz, 1), device=device, dtype=torch.float32)
-    for b in range(bsz):
-        if char_mask[b].any():
-            med_w[b, 0] = bw[b, char_mask[b]].median().clamp(min=1.0)
-            med_h[b, 0] = bh[b, char_mask[b]].median().clamp(min=1.0)
+    med_w, med_h = _branchless_char_scale(bboxes, char_mask, char_med_size)
 
-    # Normalized centers for isotropic k-NN distance
     w_img = img_sizes[:, 0:1].clamp(min=1.0)
     h_img = img_sizes[:, 1:2].clamp(min=1.0)
-    pts = torch.stack([cx / w_img, cy / h_img], dim=-1)  # (B, N, 2)
+    pts = torch.stack([cx / w_img, cy / h_img], dim=-1)
 
-    dist = torch.cdist(pts, pts, p=2)  # (B, N, N)
-    # Mask self-loops and padded targets to +inf
+    dist = torch.cdist(pts, pts, p=2)
     eye = torch.eye(n_max, device=device, dtype=torch.bool).unsqueeze(0)
     invalid_tgt = (~char_mask).unsqueeze(1) | eye
     dist_masked = dist.masked_fill(invalid_tgt, 1e6)
@@ -73,7 +68,6 @@ def build_knn_graph_gpu(
     knn_valid = (top_d < 1e5) & char_mask.unsqueeze(-1)
     knn_idx = torch.where(knn_valid, top_idx, torch.zeros_like(top_idx))
 
-    # Gather neighbor box attributes: (B, N, K)
     idx_flat = knn_idx.reshape(bsz, -1)
     nb_x1 = torch.gather(bboxes[..., 0], 1, idx_flat).view(bsz, n_max, k)
     nb_y1 = torch.gather(bboxes[..., 1], 1, idx_flat).view(bsz, n_max, k)
@@ -97,7 +91,6 @@ def build_knn_graph_gpu(
     log_wr = torch.log(nb_w / src_w)
     log_hr = torch.log(nb_h / src_h)
 
-    # 1D horizontal/vertical overlap and 2D IoU
     ix1 = torch.maximum(src_x1, nb_x1)
     ix2 = torch.minimum(src_x1 + src_w, nb_x1 + nb_w)
     iy1 = torch.maximum(src_y1, nb_y1)
@@ -133,7 +126,7 @@ def build_knn_graph_gpu(
 
 
 class DenseKNNGATv2Layer(nn.Module):
-    """Fused tensorized GATv2 over fixed-K neighbors (zero scatter atomics, torch.compile ready)."""
+    """Fused tensorized GATv2 over fixed-K neighbors with native RMSNorm (zero scatter atomics)."""
 
     def __init__(self, dim: int = 256, heads: int = 4, edge_dim: int = 64, dropout: float = 0.1) -> None:
         super().__init__()
@@ -142,7 +135,7 @@ class DenseKNNGATv2Layer(nn.Module):
         self.heads = heads
         self.head_dim = dim // heads
 
-        self.norm1 = nn.LayerNorm(dim)
+        self.norm1 = nn.RMSNorm(dim)
         self.lin_l = nn.Linear(dim, dim, bias=False)
         self.lin_r = nn.Linear(dim, dim, bias=False)
         self.lin_e = nn.Linear(edge_dim, dim, bias=False)
@@ -152,7 +145,7 @@ class DenseKNNGATv2Layer(nn.Module):
         self.out_proj = nn.Linear(dim, dim)
         self.drop = nn.Dropout(dropout)
 
-        self.norm2 = nn.LayerNorm(dim)
+        self.norm2 = nn.RMSNorm(dim)
         self.ffn = nn.Sequential(
             nn.Linear(dim, dim * 2),
             nn.GELU(),
@@ -168,33 +161,24 @@ class DenseKNNGATv2Layer(nn.Module):
         knn_valid: torch.Tensor,
         edge_emb: torch.Tensor,
     ) -> torch.Tensor:
-        """Args:
-            h: (B, N, D)
-            knn_idx: (B, N, K)
-            knn_valid: (B, N, K) bool
-            edge_emb: (B, N, K, edge_dim)
-        """
         bsz, n_max, k = knn_idx.shape
         x = self.norm1(h)
 
         hl = self.lin_l(x).view(bsz, n_max, 1, self.heads, self.head_dim)
-        hr_all = self.lin_r(x)  # (B, N, D)
+        hr_all = self.lin_r(x)
 
-        # Gather neighbor features: (B, N, K, D)
         flat_idx = knn_idx.reshape(bsz, -1).unsqueeze(-1).expand(-1, -1, self.dim)
         hr_nb = torch.gather(hr_all, 1, flat_idx).view(bsz, n_max, k, self.heads, self.head_dim)
         he = self.lin_e(edge_emb).view(bsz, n_max, k, self.heads, self.head_dim)
 
-        # GATv2 dynamic attention: a^T LeakyReLU(W_l h_i + W_r h_j + W_e e_ij)
         att_in = F.leaky_relu(hl + hr_nb + he, negative_slope=0.2)
-        logits = (att_in * self.attn_vec.view(1, 1, 1, self.heads, self.head_dim)).sum(dim=-1)  # (B, N, K, H)
+        logits = (att_in * self.attn_vec.view(1, 1, 1, self.heads, self.head_dim)).sum(dim=-1)
         logits = logits.masked_fill(~knn_valid.unsqueeze(-1), -1e4)
 
         alpha = F.softmax(logits, dim=2)
         alpha = torch.where(knn_valid.unsqueeze(-1), alpha, torch.zeros_like(alpha))
         alpha = self.drop(alpha)
 
-        # Aggregate neighbor + edge messages
         msg = (alpha.unsqueeze(-1) * (hr_nb + he)).sum(dim=2).reshape(bsz, n_max, self.dim)
         h = h + self.drop(self.out_proj(msg))
         h = h + self.ffn(self.norm2(h))
@@ -202,7 +186,7 @@ class DenseKNNGATv2Layer(nn.Module):
 
 
 class CharLevelGNN(nn.Module):
-    """Stage-2 Character-level Sparse GNN for within-column linking & role prediction."""
+    """Stage-2 Character-level Sparse GNN (zero-sync, RMSNorm, torch.compile ready)."""
 
     def __init__(
         self,
@@ -217,24 +201,22 @@ class CharLevelGNN(nn.Module):
         self.dim = dim
         self.knn_k = knn_k
 
-        # Node input: vis_feat (dim) + sincos box (64) + rel_sizes (3)
         self.node_in = nn.Sequential(
             nn.Linear(dim + 64 + 3, dim),
-            nn.LayerNorm(dim),
+            nn.RMSNorm(dim),
             nn.GELU(),
         )
         self.edge_in = nn.Sequential(
             nn.Linear(10, edge_dim),
-            nn.LayerNorm(edge_dim),
+            nn.RMSNorm(edge_dim),
             nn.GELU(),
             nn.Linear(edge_dim, edge_dim),
         )
         self.layers = nn.ModuleList(
             [DenseKNNGATv2Layer(dim=dim, heads=heads, edge_dim=edge_dim, dropout=dropout) for _ in range(num_layers)]
         )
-        self.final_norm = nn.LayerNorm(dim)
+        self.final_norm = nn.RMSNorm(dim)
 
-        # Next-character pointer head: scores over K neighbors + 1 END_OF_COL logit
         self.edge_scorer = nn.Sequential(
             nn.Linear(dim * 2 + edge_dim, dim // 2),
             nn.GELU(),
@@ -245,7 +227,6 @@ class CharLevelGNN(nn.Module):
             nn.GELU(),
             nn.Linear(dim // 2, 1),
         )
-        # Auxiliary role head: COL_START, COL_MID, COL_END, SINGLE_CHAR
         self.role_head = nn.Linear(dim, 4)
 
     def forward(
@@ -254,11 +235,13 @@ class CharLevelGNN(nn.Module):
         bboxes: torch.Tensor,
         char_mask: torch.Tensor,
         img_sizes: torch.Tensor,
+        char_med_size: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         bsz, n_max, _ = bboxes.shape
-        device = bboxes.device
 
-        knn_idx, knn_valid, edge_attr = build_knn_graph_gpu(bboxes, char_mask, img_sizes, k=self.knn_k)
+        knn_idx, knn_valid, edge_attr = build_knn_graph_gpu(
+            bboxes, char_mask, img_sizes, k=self.knn_k, char_med_size=char_med_size
+        )
 
         w_img = img_sizes[:, 0:1].clamp(min=1.0).unsqueeze(-1)
         h_img = img_sizes[:, 1:2].clamp(min=1.0).unsqueeze(-1)
@@ -266,16 +249,11 @@ class CharLevelGNN(nn.Module):
         cy = (bboxes[..., 1:2] + bboxes[..., 3:4] * 0.5) / h_img
         nw = bboxes[..., 2:3] / w_img
         nh = bboxes[..., 3:4] / h_img
-        pos_enc = sincos_box_encoding(torch.cat([cx, cy, nw, nh], dim=-1), num_freqs=8)  # (B, N, 64)
+        pos_enc = sincos_box_encoding(torch.cat([cx, cy, nw, nh], dim=-1), num_freqs=8)
 
         bw = bboxes[..., 2].clamp(min=1.0)
         bh = bboxes[..., 3].clamp(min=1.0)
-        med_w = torch.ones((bsz, 1), device=device, dtype=torch.float32)
-        med_h = torch.ones((bsz, 1), device=device, dtype=torch.float32)
-        for b in range(bsz):
-            if char_mask[b].any():
-                med_w[b, 0] = bw[b, char_mask[b]].median().clamp(min=1.0)
-                med_h[b, 0] = bh[b, char_mask[b]].median().clamp(min=1.0)
+        med_w, med_h = _branchless_char_scale(bboxes, char_mask, char_med_size)
 
         rel_size = torch.stack(
             [
@@ -296,17 +274,16 @@ class CharLevelGNN(nn.Module):
             h = h * char_mask.unsqueeze(-1).to(h.dtype)
         h = self.final_norm(h)
 
-        # Next-character logits: (B, N, K + 1), index K == END_OF_COL
         flat_idx = knn_idx.reshape(bsz, -1).unsqueeze(-1).expand(-1, -1, self.dim)
         h_nb = torch.gather(h, 1, flat_idx).view(bsz, n_max, self.knn_k, self.dim)
         h_src = h.unsqueeze(2).expand(-1, -1, self.knn_k, -1)
 
-        nbr_logits = self.edge_scorer(torch.cat([h_src, h_nb, edge_emb], dim=-1)).squeeze(-1)  # (B, N, K)
+        nbr_logits = self.edge_scorer(torch.cat([h_src, h_nb, edge_emb], dim=-1)).squeeze(-1)
         nbr_logits = nbr_logits.masked_fill(~knn_valid, -1e4)
-        eoc_logit = self.end_of_col_head(h)  # (B, N, 1)
+        eoc_logit = self.end_of_col_head(h)
 
-        next_logits = torch.cat([nbr_logits, eoc_logit], dim=-1)  # (B, N, K + 1)
-        role_logits = self.role_head(h)  # (B, N, 4)
+        next_logits = torch.cat([nbr_logits, eoc_logit], dim=-1)
+        role_logits = self.role_head(h)
 
         return {
             "char_h": h,

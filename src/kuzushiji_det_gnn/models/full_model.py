@@ -73,14 +73,49 @@ class KuzushijiDetGNN(nn.Module):
             dropout=cfg.dropout,
         )
 
+    def forward_gnn_stages(
+        self,
+        vis_feat: torch.Tensor,
+        gnn_boxes: torch.Tensor,
+        batch: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        """Pure-tensor GNN + Column Transformer stages (ideal target for hybrid `torch.compile`)."""
+        char_out = self.char_gnn(
+            vis_feat=vis_feat,
+            bboxes=gnn_boxes,
+            char_mask=batch["char_mask"],
+            img_sizes=batch["img_sizes"],
+            char_med_size=batch.get("char_med_size"),
+        )
+        col_h, col_start_xy, col_end_xy, col_mean_size = self.col_pool(
+            char_h=char_out["char_h"],
+            bboxes=gnn_boxes,
+            char_mask=batch["char_mask"],
+            char_col_id=batch["char_col_id"],
+            col_bboxes=batch["col_bboxes"],
+            col_mask=batch["col_mask"],
+            col_start_idx=batch["col_start_idx"],
+            col_end_idx=batch["col_end_idx"],
+            img_sizes=batch["img_sizes"],
+        )
+        col_out = self.col_tf(
+            col_h=col_h,
+            col_bboxes=batch["col_bboxes"],
+            col_mask=batch["col_mask"],
+            col_start_xy=col_start_xy,
+            col_end_xy=col_end_xy,
+            col_mean_size=col_mean_size,
+            img_sizes=batch["img_sizes"],
+        )
+        return {**char_out, **col_out}
+
     def forward(
         self,
         batch: dict[str, torch.Tensor],
         run_gnn: bool = True,
         box_jitter: float = 0.0,
     ) -> dict[str, torch.Tensor]:
-        """Training forward pass (shared encoder -> CenterNet -> Stage-2 Char GNN -> Stage-3 Col TF)."""
-        feat = self.backbone(batch["images"])  # (B, D, H/4, W/4)
+        feat = self.backbone(batch["images"])
         det_out = self.det_head(feat)
 
         outputs: dict[str, torch.Tensor] = dict(det_out)
@@ -93,31 +128,7 @@ class KuzushijiDetGNN(nn.Module):
 
         gnn_boxes = _jitter_boxes(bboxes, char_mask, img_sizes, jitter=box_jitter) if self.training else bboxes
         vis_feat = self.roi_extractor(feat, gnn_boxes, char_mask)
-
-        char_out = self.char_gnn(vis_feat, gnn_boxes, char_mask, img_sizes)
-        outputs.update(char_out)
-
-        col_h, col_start_xy, col_end_xy, col_mean_size = self.col_pool(
-            char_h=char_out["char_h"],
-            bboxes=gnn_boxes,
-            char_mask=char_mask,
-            char_col_id=batch["char_col_id"],
-            col_bboxes=batch["col_bboxes"],
-            col_mask=batch["col_mask"],
-            col_start_idx=batch["col_start_idx"],
-            col_end_idx=batch["col_end_idx"],
-            img_sizes=img_sizes,
-        )
-        col_out = self.col_tf(
-            col_h=col_h,
-            col_bboxes=batch["col_bboxes"],
-            col_mask=batch["col_mask"],
-            col_start_xy=col_start_xy,
-            col_end_xy=col_end_xy,
-            col_mean_size=col_mean_size,
-            img_sizes=img_sizes,
-        )
-        outputs.update(col_out)
+        outputs.update(self.forward_gnn_stages(vis_feat, gnn_boxes, batch))
         return outputs
 
     @torch.no_grad()
@@ -148,13 +159,12 @@ class KuzushijiDetGNN(nn.Module):
         )
 
         vis_feat = self.roi_extractor(feat, pred_boxes, pred_mask)
-        char_out = self.char_gnn(vis_feat, pred_boxes, pred_mask, img_sizes)
+        char_out = self.char_gnn(vis_feat, pred_boxes, pred_mask, img_sizes, char_med_size=None)
 
         bsz = images.shape[0]
         device = images.device
         results: list[dict[str, Any]] = []
 
-        # Decode Stage-2 chains per page, then batch Stage-3 column ordering
         page_chains: list[list[list[int]]] = []
         max_m = 1
         for b in range(bsz):
@@ -168,7 +178,6 @@ class KuzushijiDetGNN(nn.Module):
             page_chains.append(chains)
             max_m = max(max_m, len(chains))
 
-        # Assemble column tensors for Stage-3
         n_max = pred_boxes.shape[1]
         char_col_id = torch.full((bsz, n_max), -1, device=device, dtype=torch.long)
         col_bboxes = torch.zeros((bsz, max_m, 4), device=device, dtype=torch.float32)
@@ -216,7 +225,12 @@ class KuzushijiDetGNN(nn.Module):
             if m_b == 0:
                 results.append({"ordered_bboxes": [], "ordered_scores": [], "columns": []})
                 continue
-            col_order = decode_column_order_beam(col_out["col_trans_logits"][b], m_valid=m_b, beam_width=bw)
+            col_order = decode_column_order_beam(
+                col_out["col_trans_logits"][b],
+                m_valid=m_b,
+                beam_width=bw,
+                col_order_a=col_out["col_order_a"][b],
+            )
             ordered_char_idxs: list[int] = []
             ordered_cols: list[list[int]] = []
             cursor = 0
@@ -237,3 +251,53 @@ class KuzushijiDetGNN(nn.Module):
             )
 
         return results
+
+
+class HybridCompiledDetGNN(nn.Module):
+    """Non-invasive hybrid compile wrapper inspired by sumi-ocr's HybridCompiledV10 (4.6x speedup).
+
+    Keeps Conv2d backbone & detector head in cuDNN Eager (`channels_last` NHWC) to avoid
+    Inductor `convolution_backward_lowering` recompilation stalls on dynamic image sizes,
+    while compiling the GNN and Graph Transformer stages with `torch.compile(dynamic=True)`.
+    """
+
+    def __init__(self, model: KuzushijiDetGNN, compile_gnn: bool = True, channels_last_conv: bool = True) -> None:
+        super().__init__()
+        self.model = model
+        self.channels_last_conv = channels_last_conv
+        if channels_last_conv:
+            self.model.backbone = self.model.backbone.to(memory_format=torch.channels_last)
+            self.model.det_head = self.model.det_head.to(memory_format=torch.channels_last)
+
+        if compile_gnn and hasattr(torch, "compile"):
+            self._gnn_fn = torch.compile(self.model.forward_gnn_stages, dynamic=True)
+        else:
+            self._gnn_fn = self.model.forward_gnn_stages
+
+    def forward(
+        self,
+        batch: dict[str, torch.Tensor],
+        run_gnn: bool = True,
+        box_jitter: float = 0.0,
+    ) -> dict[str, torch.Tensor]:
+        images = batch["images"]
+        if self.channels_last_conv and images.ndim == 4:
+            images = images.to(memory_format=torch.channels_last)
+
+        # Stage 1: cuDNN Eager (NHWC) — zero recompile across portrait / spread shapes
+        feat = self.model.backbone(images)
+        det_out = self.model.det_head(feat)
+
+        outputs: dict[str, torch.Tensor] = dict(det_out)
+        if not run_gnn:
+            return outputs
+
+        bboxes = batch["bboxes"]
+        char_mask = batch["char_mask"]
+        img_sizes = batch["img_sizes"]
+        gnn_boxes = _jitter_boxes(bboxes, char_mask, img_sizes, jitter=box_jitter) if self.model.training else bboxes
+        vis_feat = self.model.roi_extractor(feat, gnn_boxes, char_mask)
+
+        # Stage 2 & 3: Compiled GNN + SDPA Graph Transformer
+        outputs.update(self._gnn_fn(vis_feat, gnn_boxes, batch))
+        return outputs

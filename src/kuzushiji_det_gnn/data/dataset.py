@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 import torch
 from PIL import Image
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 from torchvision.io import ImageReadMode, read_image
 
 IMAGENET_MEAN = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(3, 1, 1)
@@ -28,6 +27,58 @@ def _load_rgb_tensor(path: Path) -> torch.Tensor:
         return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
 
 
+class AspectGroupedBatchSampler(Sampler[list[int]]):
+    """Group pages by (aspect_ratio, char_count) within mega-batches to minimize padding waste.
+
+    Inspired by sumi-ocr's LengthGroupedBatchSampler: preserves stochasticity across epochs
+    while keeping batch shapes tight for low padding overhead and minimal compile guards.
+    """
+
+    def __init__(
+        self,
+        entries: list[dict[str, Any]],
+        batch_size: int,
+        group_factor: int = 32,
+        drop_last: bool = True,
+        seed: int = 42,
+    ) -> None:
+        self.batch_size = batch_size
+        self.group_factor = max(1, group_factor)
+        self.drop_last = drop_last
+        self.seed = seed
+        self.epoch = 0
+        self.sort_keys = [
+            (round(float(e["width"]) / max(1.0, float(e["height"])), 1), len(e["bboxes"]))
+            for e in entries
+        ]
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        n = len(self.sort_keys)
+        return n // self.batch_size if self.drop_last else (n + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self) -> Iterator[list[int]]:
+        rng = np.random.default_rng(self.seed + self.epoch)
+        n = len(self.sort_keys)
+        perm = rng.permutation(n).tolist()
+
+        mega = self.batch_size * self.group_factor
+        batches: list[list[int]] = []
+        for start in range(0, n, mega):
+            chunk = perm[start : start + mega]
+            chunk.sort(key=lambda idx: self.sort_keys[idx])
+            for b_start in range(0, len(chunk), self.batch_size):
+                batch = chunk[b_start : b_start + self.batch_size]
+                if len(batch) == self.batch_size or not self.drop_last:
+                    batches.append(batch)
+
+        order = rng.permutation(len(batches)).tolist()
+        for idx in order:
+            yield batches[idx]
+
+
 def _merge_synthetic_spread(
     right_img: torch.Tensor,
     right_item: dict[str, Any],
@@ -35,10 +86,7 @@ def _merge_synthetic_spread(
     left_item: dict[str, Any],
     long_side: int,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Combine two portrait pages into a traditional right-to-left Japanese spread.
-
-    Reading order: right page (columns 0..M_r-1) -> left page (columns M_r..M_r+M_l-1).
-    """
+    """Combine two portrait pages into a traditional right-to-left Japanese spread."""
     _, hr, wr = right_img.shape
     _, hl, wl = left_img.shape
     h_comb = max(hr, hl)
@@ -48,7 +96,6 @@ def _merge_synthetic_spread(
     canvas[:, :hl, :wl] = left_img
     canvas[:, :hr, wl : wl + wr] = right_img
 
-    # Scale down so spread long side matches `long_side`
     scale = long_side / float(max(w_comb, h_comb))
     new_h = max(1, int(round(h_comb * scale)))
     new_w = max(1, int(round(w_comb * scale)))
@@ -62,7 +109,6 @@ def _merge_synthetic_spread(
     else:
         canvas_f = canvas
 
-    # Right page is read FIRST (x shifted by +wl), Left page is read SECOND
     rb = right_item["bboxes"].clone()
     if len(rb) > 0:
         rb[:, 0] += float(wl)
@@ -87,7 +133,6 @@ def _merge_synthetic_spread(
     col_start_idx = torch.cat([right_item["col_start_idx"], left_item["col_start_idx"] + nr], dim=0)
     col_end_idx = torch.cat([right_item["col_end_idx"], left_item["col_end_idx"] + nr], dim=0)
 
-    # Keep segments disjoint between right and left pages
     has_segs = bool(right_item["has_segs"] and left_item["has_segs"])
     if has_segs:
         rseg = right_item["col_seg_id"]
@@ -145,7 +190,6 @@ class KuzushijiPageDataset(Dataset):
             index_data = torch.load(self.cache_dir / "index.pt", map_location="cpu", weights_only=False)
             self.entries = index_data["splits"][split]
 
-        # Build same-book adjacency index for fast O(1) synthetic spread pairing
         self.next_same_book: dict[int, int] = {}
         for i in range(len(self.entries) - 1):
             if self.entries[i]["book_id"] == self.entries[i + 1]["book_id"]:
@@ -163,7 +207,6 @@ class KuzushijiPageDataset(Dataset):
         item = self.entries[idx]
         img = self._get_image(item)
 
-        # Synthetic spread augmentation (pairs adjacent portrait pages from same book)
         if (
             self.synthetic_spread_prob > 0.0
             and idx in self.next_same_book
@@ -175,10 +218,8 @@ class KuzushijiPageDataset(Dataset):
             if nxt_img.shape[2] <= nxt_img.shape[1]:
                 img, item = _merge_synthetic_spread(img, item, nxt_img, nxt, self.long_side)
 
-        # Light photometric jitter during training (fast vectorized uint8->float32)
         img_f = img.float().div_(255.0)
         if self.split == "train":
-            # Random brightness/contrast jitter (preserves ink contrast)
             alpha = 0.85 + 0.30 * float(torch.rand(1).item())
             beta = -0.06 + 0.12 * float(torch.rand(1).item())
             img_f = (img_f * alpha + beta).clamp_(0.0, 1.0)
@@ -186,7 +227,6 @@ class KuzushijiPageDataset(Dataset):
 
         n = min(len(item["bboxes"]), self.max_chars)
         m = min(len(item["col_bboxes"]), self.max_cols)
-        # Keep char/col consistency if truncated
         bboxes = item["bboxes"][:n].float()
         char_next = item["char_next"][:n].long()
         char_next = torch.where(char_next < n, char_next, torch.full_like(char_next, -1))
@@ -198,6 +238,13 @@ class KuzushijiPageDataset(Dataset):
         col_end_idx = item["col_end_idx"][:m].long().clamp(max=max(0, n - 1))
         col_seg_id = item["col_seg_id"][:m].long()
 
+        # Precompute per-page median char (w, h) on CPU to avoid GPU->CPU sync in forward
+        if n > 0:
+            med_w = float(bboxes[:, 2].median().clamp(min=1.0).item())
+            med_h = float(bboxes[:, 3].median().clamp(min=1.0).item())
+        else:
+            med_w, med_h = 1.0, 1.0
+
         col_weight = 1.0 if item["has_exact_cols"] else self.pseudo_col_loss_weight
 
         return {
@@ -206,6 +253,7 @@ class KuzushijiPageDataset(Dataset):
             "width": int(img_f.shape[2]),
             "height": int(img_f.shape[1]),
             "bboxes": bboxes,
+            "char_med_size": (med_w, med_h),
             "char_next": char_next,
             "char_role": char_role,
             "char_col_id": char_col_id,
@@ -224,7 +272,7 @@ def collate_pages(
     char_bucket_multiple: int = 64,
     col_bucket_multiple: int = 16,
 ) -> dict[str, Any]:
-    """Bucket-padded collation for fixed-shape `torch.compile` execution."""
+    """Bucket-padded collation with CPU-precomputed metadata (zero GPU->CPU syncs in training)."""
     bsz = len(batch)
     max_h = _ceil_to_multiple(max(x["height"] for x in batch), pad_divisor)
     max_w = _ceil_to_multiple(max(x["width"] for x in batch), pad_divisor)
@@ -236,6 +284,7 @@ def collate_pages(
 
     images = torch.zeros((bsz, 3, max_h, max_w), dtype=torch.float32)
     img_sizes = torch.zeros((bsz, 2), dtype=torch.float32)  # (W, H)
+    char_med_size = torch.ones((bsz, 2), dtype=torch.float32)  # (med_w, med_h)
 
     bboxes = torch.zeros((bsz, max_n, 4), dtype=torch.float32)
     char_mask = torch.zeros((bsz, max_n), dtype=torch.bool)
@@ -249,6 +298,10 @@ def collate_pages(
     col_end_idx = torch.zeros((bsz, max_m), dtype=torch.long)
     col_seg_id = torch.full((bsz, max_m), -1, dtype=torch.long)
 
+    # Precomputed CPU targets for Stage-3 (eliminates GPU->CPU .item() loops in loss!)
+    col_targets = torch.full((bsz, max_m + 1), -100, dtype=torch.long)
+    col_rank = torch.full((bsz, max_m), -1, dtype=torch.long)
+
     col_weight = torch.zeros((bsz,), dtype=torch.float32)
     has_segs = torch.zeros((bsz,), dtype=torch.bool)
     image_ids: list[str] = []
@@ -258,6 +311,8 @@ def collate_pages(
         images[b, :, :h, :w] = x["image"]
         img_sizes[b, 0] = float(w)
         img_sizes[b, 1] = float(h)
+        char_med_size[b, 0] = float(x["char_med_size"][0])
+        char_med_size[b, 1] = float(x["char_med_size"][1])
         image_ids.append(x["image_id"])
 
         n = len(x["bboxes"])
@@ -276,12 +331,20 @@ def collate_pages(
             col_end_idx[b, :m] = x["col_end_idx"]
             col_seg_id[b, :m] = x["col_seg_id"]
 
+            # Precompute reading-order transition targets: BOS(0)->0, c->c+1, m-1->EOS(max_m)
+            col_targets[b, 0] = 0
+            if m > 1:
+                col_targets[b, 1:m] = torch.arange(1, m, dtype=torch.long)
+            col_targets[b, m] = max_m
+            col_rank[b, :m] = torch.arange(m, dtype=torch.long)
+
         col_weight[b] = x["col_weight"]
         has_segs[b] = x["has_segs"]
 
     return {
         "images": images,
         "img_sizes": img_sizes,
+        "char_med_size": char_med_size,
         "image_ids": image_ids,
         "bboxes": bboxes,
         "char_mask": char_mask,
@@ -293,6 +356,8 @@ def collate_pages(
         "col_start_idx": col_start_idx,
         "col_end_idx": col_end_idx,
         "col_seg_id": col_seg_id,
+        "col_targets": col_targets,
+        "col_rank": col_rank,
         "col_weight": col_weight,
         "has_segs": has_segs,
     }

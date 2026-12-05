@@ -3,10 +3,15 @@ from __future__ import annotations
 import torch
 
 from kuzushiji_det_gnn.config import ModelConfig
-from kuzushiji_det_gnn.data.dataset import KuzushijiPageDataset, collate_pages
+from kuzushiji_det_gnn.data.dataset import AspectGroupedBatchSampler, KuzushijiPageDataset, collate_pages
 from kuzushiji_det_gnn.data.pseudo_layout import extract_page_graph_annotation
-from kuzushiji_det_gnn.models.decoder import decode_char_chains, decode_column_order_beam
-from kuzushiji_det_gnn.models.full_model import KuzushijiDetGNN
+from kuzushiji_det_gnn.engine.train import ModelEMA, _build_optimizer
+from kuzushiji_det_gnn.models.decoder import (
+    decode_char_chains,
+    decode_column_order_beam,
+    decode_order_pairwise,
+)
+from kuzushiji_det_gnn.models.full_model import HybridCompiledDetGNN, KuzushijiDetGNN
 from kuzushiji_det_gnn.models.losses import KuzushijiMultiTaskLoss
 
 
@@ -55,7 +60,6 @@ def _build_small_batch() -> dict:
         "has_exact_cols": True,
         "has_segs": True,
     }
-    # Second sample: empty page (tests robustness on 12.4% empty pages in dataset)
     empty_entry = {
         "image_id": "p1_empty",
         "book_id": "test_book",
@@ -77,7 +81,7 @@ def _build_small_batch() -> dict:
     return collate_pages([ds[0], ds[1]], pad_divisor=32, char_bucket_multiple=16, col_bucket_multiple=8)
 
 
-def test_full_model_forward_backward_and_predict() -> None:
+def test_full_model_forward_backward_ema_and_predict() -> None:
     cfg = ModelConfig(
         backbone_name="resnet18",
         pretrained=False,
@@ -92,51 +96,67 @@ def test_full_model_forward_backward_and_predict() -> None:
         det_max_objs=20,
     )
     model = KuzushijiDetGNN(cfg)
+    hybrid = HybridCompiledDetGNN(model, compile_gnn=False, channels_last_conv=True)
+    ema = ModelEMA(model, decay=0.99)
+    opt = _build_optimizer(model, lr=1e-3, backbone_lr_scale=0.2, weight_decay=0.01, fused=False)
     criterion = KuzushijiMultiTaskLoss(stride=cfg.det_stride)
     batch = _build_small_batch()
 
-    # Forward + Backward
+    # Forward + Backward via HybridCompiledDetGNN
     model.train()
-    outputs = model(batch, run_gnn=True, box_jitter=0.05)
+    outputs = hybrid(batch, run_gnn=True, box_jitter=0.05)
+    assert "col_order_a" in outputs
     losses = criterion(outputs, batch, compute_gnn_loss=True)
     assert torch.isfinite(losses["loss"])
     assert losses["loss"].item() > 0.0
+    assert losses["loss_col_pair"].item() > 0.0
 
+    opt.zero_grad(set_to_none=True)
     losses["loss"].backward()
-    # Confirm gradients flow into backbone, detector, char_gnn, and col_tf
     assert model.det_head.hm_head[-1].weight.grad is not None
     assert model.char_gnn.role_head.weight.grad is not None
-    assert model.col_tf.src_proj.weight.grad is not None
+    assert model.col_tf.order_q.weight.grad is not None
+    opt.step()
+    ema.update(model)
 
-    # End-to-End Inference
-    preds = model.predict(batch["images"], batch["img_sizes"], score_thresh=0.05, beam_width=4)
+    preds = ema.ema.predict(batch["images"], batch["img_sizes"], score_thresh=0.05, beam_width=4)
     assert len(preds) == 2
     assert "ordered_bboxes" in preds[0] and "columns" in preds[0]
 
 
-def test_decoders_exact_recovery() -> None:
-    # 4 chars forming 2 chains: [0 -> 1] and [2 -> 3]
-    k = 2
+def test_decoders_and_aspect_sampler() -> None:
     knn_idx = torch.tensor([[1, 2], [0, 2], [3, 0], [2, 1]], dtype=torch.long)
     knn_valid = torch.ones((4, 2), dtype=torch.bool)
     next_logits = torch.tensor(
         [
-            [5.0, -5.0, -5.0],  # 0 -> 1
-            [-5.0, -5.0, 5.0],  # 1 -> END
-            [5.0, -5.0, -5.0],  # 2 -> 3
-            [-5.0, -5.0, 5.0],  # 3 -> END
+            [5.0, -5.0, -5.0],
+            [-5.0, -5.0, 5.0],
+            [5.0, -5.0, -5.0],
+            [-5.0, -5.0, 5.0],
         ],
         dtype=torch.float32,
     )
-    chains = decode_char_chains(next_logits, knn_idx, knn_valid, n_valid=4)
-    assert chains == [[0, 1], [2, 3]]
+    assert decode_char_chains(next_logits, knn_idx, knn_valid, n_valid=4) == [[0, 1], [2, 3]]
 
     # 3 columns with true reading order: [2, 0, 1]
-    # rows: [BOS, col0, col1, col2], cols: [col0, col1, col2, EOS]
     col_logits = torch.full((4, 4), -5.0)
-    col_logits[0, 2] = 5.0  # BOS -> col2
-    col_logits[3, 0] = 5.0  # col2 -> col0
-    col_logits[1, 1] = 5.0  # col0 -> col1
-    col_logits[2, 3] = 5.0  # col1 -> EOS
-    order = decode_column_order_beam(col_logits, m_valid=3, beam_width=4)
-    assert order == [2, 0, 1]
+    col_logits[0, 2] = 5.0
+    col_logits[3, 0] = 5.0
+    col_logits[1, 1] = 5.0
+    col_logits[2, 3] = 5.0
+
+    # Antisymmetric pairwise matrix for [2, 0, 1] (a[i, j] > 0 iff i before j)
+    a = torch.zeros((3, 3), dtype=torch.float32)
+    a[2, 0] = 5.0; a[0, 2] = -5.0
+    a[2, 1] = 5.0; a[1, 2] = -5.0
+    a[0, 1] = 5.0; a[1, 0] = -5.0
+
+    assert decode_order_pairwise(a, m_valid=3) == [2, 0, 1]
+    assert decode_column_order_beam(col_logits, m_valid=3, beam_width=4, col_order_a=a) == [2, 0, 1]
+
+    # AspectGroupedBatchSampler sanity check
+    dummy_entries = [{"width": 1000 if i % 2 == 0 else 2000, "height": 1500, "bboxes": [0] * (i * 10)} for i in range(16)]
+    sampler = AspectGroupedBatchSampler(dummy_entries, batch_size=4, group_factor=4, drop_last=True, seed=42)
+    batches = list(sampler)
+    assert len(batches) == 4
+    assert sorted(idx for b in batches for idx in b) == list(range(16))

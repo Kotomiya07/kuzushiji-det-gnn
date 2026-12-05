@@ -18,12 +18,14 @@ class DataConfig:
     split_seed: int = 42
     synthetic_spread_prob: float = 0.25
     pseudo_col_loss_weight: float = 0.5
-    num_workers: int = 8
-    prefetch_factor: 4 = 4
+    num_workers: int = 6
+    prefetch_factor: int = 4
     char_bucket_multiple: int = 64
     col_bucket_multiple: int = 16
     max_chars: int = 1280
     max_cols: int = 128
+    use_aspect_grouped_sampler: bool = True
+    sampler_group_factor: int = 32
 
 
 @dataclass
@@ -54,6 +56,7 @@ class LossWeights:
     char_next: float = 1.0
     char_role: float = 0.3
     col_next: float = 1.0
+    col_pair_order: float = 0.5
     seg_pair: float = 0.5
 
 
@@ -69,9 +72,11 @@ class TrainConfig:
     grad_clip_norm: float = 1.0
     gt_box_jitter: float = 0.08
     gt_box_drop_prob: float = 0.05
+    ema_decay: float = 0.999
     use_bf16: bool = True
     use_channels_last: bool = True
-    use_compile: bool = True
+    compile_mode: str = "hybrid"
+    cudnn_benchmark: bool = False
     loss_weights: LossWeights = field(default_factory=LossWeights)
     output_dir: str = "checkpoints/default"
     seed: int = 42

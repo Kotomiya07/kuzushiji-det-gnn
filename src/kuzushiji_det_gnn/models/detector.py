@@ -31,13 +31,12 @@ class CenterNetP2Head(nn.Module):
             nn.SiLU(inplace=True),
             nn.Conv2d(hidden_dim, 2, kernel_size=1),
         )
-        # Initialize heatmap bias to -log((1 - 0.1) / 0.1) for Focal Loss stability
         nn.init.constant_(self.hm_head[-1].bias, -math.log((1.0 - 0.1) / 0.1))
 
     def forward(self, feat: torch.Tensor) -> dict[str, torch.Tensor]:
-        hm_logits = self.hm_head(feat)  # (B, 1, H/4, W/4)
-        wh = F.softplus(self.wh_head(feat))  # (B, 2, H/4, W/4) positive size in stride units
-        off = torch.sigmoid(self.off_head(feat))  # (B, 2, H/4, W/4) in (0, 1)
+        hm_logits = self.hm_head(feat)
+        wh = F.softplus(self.wh_head(feat))
+        off = torch.sigmoid(self.off_head(feat))
         return {"hm_logits": hm_logits, "wh": wh, "off": off}
 
 
@@ -52,18 +51,11 @@ def decode_centernet_peaks(
     max_objs: int = 700,
     nms_iou: float = 0.45,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fast GPU CenterNet peak decoding + optional NMS.
-
-    Returns:
-        bboxes: (B, N_out, 4) [x_min, y_min, w, h] in resized image pixels
-        scores: (B, N_out) float32
-        mask: (B, N_out) bool
-    """
+    """Fast GPU CenterNet peak decoding + optional NMS."""
     bsz, _, fh, fw = hm_logits.shape
     device = hm_logits.device
     hm = torch.sigmoid(hm_logits.float())
 
-    # 3x3 local maximum suppression (native GPU MaxPool)
     hmax = F.max_pool2d(hm, kernel_size=3, stride=1, padding=1)
     keep = (hmax == hm).float()
     hm_peaks = (hm * keep).view(bsz, -1)
@@ -74,7 +66,7 @@ def decode_centernet_peaks(
     ys = (topk_inds // fw).float()
     xs = (topk_inds % fw).float()
 
-    wh_flat = wh.float().view(bsz, 2, -1).permute(0, 2, 1)  # (B, H*W, 2)
+    wh_flat = wh.float().view(bsz, 2, -1).permute(0, 2, 1)
     off_flat = off.float().view(bsz, 2, -1).permute(0, 2, 1)
 
     idx_exp = topk_inds.unsqueeze(-1).expand(-1, -1, 2)
@@ -144,7 +136,7 @@ def decode_centernet_peaks(
 
 
 class RoIFeatureExtractor(nn.Module):
-    """Extract per-character visual embeddings from P2 feature map via RoIAlign."""
+    """Zero-sync dense RoIAlign extractor (no `torch.where`/`nonzero` GPU->CPU stalls)."""
 
     def __init__(self, in_dim: int = 256, out_dim: int = 256, output_size: int = 3, stride: int = 4) -> None:
         super().__init__()
@@ -152,7 +144,7 @@ class RoIFeatureExtractor(nn.Module):
         self.spatial_scale = 1.0 / float(stride)
         self.proj = nn.Sequential(
             nn.Linear(in_dim * output_size * output_size, out_dim),
-            nn.LayerNorm(out_dim),
+            nn.RMSNorm(out_dim),
             nn.GELU(),
         )
 
@@ -172,19 +164,14 @@ class RoIFeatureExtractor(nn.Module):
         bsz, n_max, _ = bboxes.shape
         device = feat.device
 
-        # Build batched RoI list [batch_idx, x1, y1, x2, y2] for valid chars only
-        valid_b, valid_n = torch.where(char_mask)
-        out = torch.zeros((bsz, n_max, self.proj[0].out_features), device=device, dtype=feat.dtype)
-        if valid_b.numel() == 0:
-            return out
+        b_idx = torch.arange(bsz, device=device, dtype=torch.float32).view(bsz, 1).expand(bsz, n_max)
+        vb = bboxes.float()
+        x1 = vb[..., 0]
+        y1 = vb[..., 1]
+        x2 = x1 + vb[..., 2].clamp(min=1.0)
+        y2 = y1 + vb[..., 3].clamp(min=1.0)
 
-        vb = bboxes[valid_b, valid_n].float()
-        x1 = vb[:, 0]
-        y1 = vb[:, 1]
-        x2 = vb[:, 0] + vb[:, 2].clamp(min=1.0)
-        y2 = vb[:, 1] + vb[:, 3].clamp(min=1.0)
-        rois = torch.stack([valid_b.float(), x1, y1, x2, y2], dim=-1)
-
+        rois = torch.stack([b_idx, x1, y1, x2, y2], dim=-1).reshape(bsz * n_max, 5)
         pooled = roi_align(
             feat.float(),
             rois,
@@ -192,7 +179,6 @@ class RoIFeatureExtractor(nn.Module):
             spatial_scale=self.spatial_scale,
             aligned=True,
         )
-        flat = pooled.flatten(1).to(self.proj[0].weight.dtype)
-        emb = self.proj(flat).to(out.dtype)
-        out[valid_b, valid_n] = emb
-        return out
+        flat = pooled.flatten(1).view(bsz, n_max, -1).to(self.proj[0].weight.dtype)
+        emb = self.proj(flat).to(feat.dtype)
+        return emb * char_mask.unsqueeze(-1).to(emb.dtype)

@@ -8,12 +8,14 @@ data:
   split_seed: 42
   synthetic_spread_prob: 0.25
   pseudo_col_loss_weight: 0.5
-  num_workers: 8
+  num_workers: 6
   prefetch_factor: 4
   char_bucket_multiple: 64
   col_bucket_multiple: 16
   max_chars: 1280
   max_cols: 128
+  use_aspect_grouped_sampler: true
+  sampler_group_factor: 32
 
 model:
   backbone_name: "convnext_small.fb_in22k_ft_in1k_384"
@@ -44,9 +46,11 @@ train:
   grad_clip_norm: 1.0
   gt_box_jitter: 0.08
   gt_box_drop_prob: 0.05
+  ema_decay: 0.999
   use_bf16: true
   use_channels_last: true
-  use_compile: true
+  compile_mode: "hybrid"  # "hybrid" (Conv eager + GNN/TF compiled), "full", or "none"
+  cudnn_benchmark: false  # Keep False on dynamic shapes to avoid cuDNN search stalls
   loss_weights:
     det_hm: 1.0
     det_wh: 0.1
@@ -54,6 +58,7 @@ train:
     char_next: 1.0
     char_role: 0.3
     col_next: 1.0
+    col_pair_order: 0.5
     seg_pair: 0.5
   output_dir: "checkpoints/default"
   seed: 42
