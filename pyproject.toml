@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kuzushiji-det-gnn"
+version = "0.1.0"
+description = "End-to-End Kuzushiji Character Detection and Hierarchical GNN Reading-Order Estimation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4.0",
+    "torchvision>=0.19.0",
+    "timm>=1.0.0",
+    "datasets>=2.20.0",
+    "pyarrow>=16.0.0",
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+    "pillow>=10.0.0",
+    "pyyaml>=6.0.1",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+kuzushiji-prepare = "kuzushiji_det_gnn.data.cache:main"
+kuzushiji-train = "kuzushiji_det_gnn.engine.train:main"
+kuzushiji-infer = "kuzushiji_det_gnn.engine.infer:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kuzushiji_det_gnn"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

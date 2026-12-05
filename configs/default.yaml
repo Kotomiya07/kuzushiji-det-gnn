@@ -1,0 +1,59 @@
+data:
+  dataset_name: "Kotomiya07/kuzushiji-dataset-coco"
+  cache_dir: "cache/kuzushiji_1536"
+  long_side: 1536
+  pad_divisor: 32
+  val_books: 5
+  test_books: 5
+  split_seed: 42
+  synthetic_spread_prob: 0.25
+  pseudo_col_loss_weight: 0.5
+  num_workers: 8
+  prefetch_factor: 4
+  char_bucket_multiple: 64
+  col_bucket_multiple: 16
+  max_chars: 1280
+  max_cols: 128
+
+model:
+  backbone_name: "convnext_small.fb_in22k_ft_in1k_384"
+  pretrained: true
+  fpn_dim: 256
+  det_stride: 4
+  roi_output_size: 3
+  knn_k: 12
+  char_gnn_layers: 3
+  char_gnn_heads: 4
+  char_gnn_edge_dim: 64
+  col_tf_layers: 2
+  col_tf_heads: 4
+  dropout: 0.1
+  det_score_thresh: 0.30
+  det_max_objs: 700
+  det_nms_iou: 0.45
+  beam_width: 8
+
+train:
+  batch_size: 4
+  grad_accum_steps: 4
+  epochs: 40
+  warmup_det_epochs: 12
+  lr: 2.0e-4
+  backbone_lr_scale: 0.2
+  weight_decay: 1.0e-2
+  grad_clip_norm: 1.0
+  gt_box_jitter: 0.08
+  gt_box_drop_prob: 0.05
+  use_bf16: true
+  use_channels_last: true
+  use_compile: true
+  loss_weights:
+    det_hm: 1.0
+    det_wh: 0.1
+    det_off: 1.0
+    char_next: 1.0
+    char_role: 0.3
+    col_next: 1.0
+    seg_pair: 0.5
+  output_dir: "checkpoints/default"
+  seed: 42
