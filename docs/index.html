@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>くずし字文字検出デモ | kuzushiji-det-gnn (Run 1 last_ema)</title>
+  <title>くずし字文字検出・読み順推定デモ | kuzushiji-det-gnn (Run 1 last_ema)</title>
   <meta
     name="description"
-    content="kuzushiji-det-gnn 現状最良モデル（Run 1 last_ema）の文字検出部を ONNX Runtime Web（WebGPU / WASM）でブラウザ内推論する静的デモページ。"
+    content="kuzushiji-det-gnn 現状最良モデル（Run 1 last_ema）の文字検出および 2 階層 GNN 読み順推定を ONNX Runtime Web（WebGPU / WASM）でブラウザ内推論する静的デモページ。"
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -22,9 +22,9 @@
     <div class="topbar-inner">
       <div class="brand-group">
         <span class="brand-mark" aria-hidden="true">字</span>
-        <h1 class="brand-title">くずし字文字検出デモ</h1>
+        <h1 class="brand-title">くずし字文字検出・読み順推定デモ</h1>
         <p class="brand-scope">
-          Run 1 最良モデル（<code>last_ema</code>・test F1 0.9796）による文字領域検出のみ対応（読み順 GNN は未対応）
+          Run 1 最良モデル（<code>last_ema</code>・test 検出 F1 0.9796 / 行内次文字 0.9908 / 異列 τ 0.9916）の全段ブラウザ内推論
         </p>
       </div>
       <div class="runtime-readout" id="runtimeStatus" aria-live="polite">
@@ -39,7 +39,7 @@
       <section class="rail-section">
         <h2 class="section-title">サンプル画像（test 分割）</h2>
         <p class="section-desc">
-          未見テスト書籍（<code>kuzushiji-dataset-coco</code>）の 1536px 画像です。選択するとブラウザ内で検出を実行します。
+          未見テスト書籍（<code>kuzushiji-dataset-coco</code>）の 1536px 画像です。選択するとブラウザ内で文字検出と読み順推定を実行します。
         </p>
         <div class="sample-list" id="sampleList" role="radiogroup" aria-label="サンプル画像選択"></div>
       </section>
@@ -65,7 +65,7 @@
       </section>
 
       <section class="rail-section">
-        <h2 class="section-title">検出パラメータ</h2>
+        <h2 class="section-title">検出・表示パラメータ</h2>
         <div class="slider-row">
           <div class="slider-header">
             <label for="threshSlider" class="slider-label">スコア閾値</label>
@@ -91,6 +91,14 @@
             <input type="checkbox" id="toggleBoxes" checked />
             <span>検出枠を表示</span>
           </label>
+          <label class="switch-label" for="toggleOrder">
+            <input type="checkbox" id="toggleOrder" checked />
+            <span>読み順番号</span>
+          </label>
+          <label class="switch-label" for="togglePath">
+            <input type="checkbox" id="togglePath" checked />
+            <span>読み順経路</span>
+          </label>
           <label class="switch-label" for="toggleScores">
             <input type="checkbox" id="toggleScores" />
             <span>スコア表示</span>
@@ -107,30 +115,26 @@
         <h2 class="section-title">モデル仕様</h2>
         <dl class="spec-list">
           <div class="spec-row">
-            <dt>モデル</dt>
-            <dd>ConvNeXt-Small + FPN P2 + CenterNet（Run 1 <code>last_ema</code>）</dd>
+            <dt>検出部（Stage 1）</dt>
+            <dd>ConvNeXt-Small + FPN P2 + CenterNet（重み INT8 / 54.1 MB）</dd>
           </div>
           <div class="spec-row">
-            <dt>量子化形式</dt>
-            <dd id="specQuant">重み INT8（DequantizeLinear / 約 54 MB）</dd>
+            <dt>読み順部（Stage 2 &amp; 3）</dt>
+            <dd>文字 GATv2（3 層 4 head / 8.9 MB）＋列 Graph Transformer（2 層 4 head / 6.2 MB、FP32）</dd>
           </div>
           <div class="spec-row">
-            <dt>前処理</dt>
-            <dd>長辺 1536px リサイズ・ImageNet 正規化・32 の倍数パディング</dd>
+            <dt>JS 処理（端末内）</dt>
+            <dd>RoIAlign (3×3)・k-NN (k=12) グラフ構築・文字チェイン復号・列ビーム探索 (beam=8)</dd>
           </div>
           <div class="spec-row">
-            <dt>後処理</dt>
-            <dd>3×3 ピーク抽出・上限 1280 文字・NMS IoU 0.45</dd>
-          </div>
-          <div class="spec-row">
-            <dt>対象範囲</dt>
-            <dd>文字のバウンディングボックス検出のみ（読み順推定 GNN は非搭載）</dd>
+            <dt>前処理・後処理</dt>
+            <dd>長辺 1536px・32 の倍数パディング・上限 1280 字・NMS IoU 0.45</dd>
           </div>
         </dl>
       </section>
     </aside>
 
-    <section class="stage-column" aria-label="検出結果プレビュー">
+    <section class="stage-column" aria-label="検出・読み順結果プレビュー">
       <div class="stage-toolbar">
         <div class="image-meta">
           <span class="image-title" id="currentImageTitle">サンプル画像を選択してください</span>
@@ -160,7 +164,8 @@
       </div>
 
       <div class="stage-subbar">
-        <span class="hover-info" id="hoverInfo">ボックスにカーソルを合わせるとスコアと座標を表示します</span>
+        <span class="hover-info" id="hoverInfo">ボックスにカーソルを合わせると読み順・列番号・スコアを表示します</span>
+        <span class="timing-breakdown" id="timingBreakdown"></span>
       </div>
 
       <div class="stage-viewport" id="stageViewport">
@@ -171,7 +176,7 @@
         <div class="stage-overlay" id="stageOverlay" aria-live="polite">
           <div class="overlay-panel">
             <p class="overlay-title" id="overlayTitle">ONNX モデルを読み込んでいます</p>
-            <p class="overlay-detail" id="overlayDetail">初回のみ約 54 MB のモデルデータを取得します</p>
+            <p class="overlay-detail" id="overlayDetail">初回のみ約 69 MB（検出 + 読み順 GNN）のモデルデータを取得します</p>
             <div class="progress-track" id="progressTrack">
               <div class="progress-fill" id="progressFill"></div>
             </div>
@@ -181,6 +186,7 @@
     </section>
   </main>
 
+  <script src="./reading_order.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>
