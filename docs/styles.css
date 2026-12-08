@@ -191,23 +191,6 @@ code {
   flex: 0 0 auto;
 }
 
-/* Hanko Vermilion Colophon Seal */
-.brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--r-sm);
-  background: var(--accent);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
-  color: #ffffff;
-  font-family: var(--font-display);
-  font-size: var(--text-heading);
-  font-weight: 600;
-  flex-shrink: 0;
-}
-
 .brand-title {
   margin: 0;
   font-family: var(--font-display);
@@ -1623,7 +1606,7 @@ input[type="range"]::-moz-range-thumb {
   }
 }
 
-@media (max-width: 1279px) {
+@media (max-width: 639px) {
   .brand-scope {
     display: none;
   }
@@ -1765,12 +1748,6 @@ input[type="range"]::-moz-range-thumb {
   .secondary-btn {
     min-height: 44px;
     padding: 0 var(--s-3);
-  }
-
-  .brand-mark {
-    width: 24px;
-    height: 24px;
-    font-size: var(--text-body);
   }
 
   .brand-title {
@@ -1926,12 +1903,6 @@ input[type="range"]::-moz-range-thumb {
 
   .brand-group {
     gap: var(--s-2);
-  }
-
-  .brand-mark {
-    width: 24px;
-    height: 24px;
-    font-size: var(--text-body);
   }
 
   .brand-title {
@@ -2279,12 +2250,6 @@ input[type="range"]::-moz-range-thumb {
 
   .brand-group {
     gap: var(--s-2);
-  }
-
-  .brand-mark {
-    width: 24px;
-    height: 24px;
-    font-size: var(--text-body);
   }
 
   .brand-title {
