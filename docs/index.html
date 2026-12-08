@@ -2,16 +2,17 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#111216" />
   <title>くずし字文字検出・読み順推定デモ | kuzushiji-det-gnn (Gate 4 last_ema)</title>
   <meta
     name="description"
-    content="kuzushiji-det-gnn 現状最良モデル（Gate 4 last_ema）の文字検出および 2 階層 GNN 読み順推定を ONNX Runtime Web（WebGPU / WASM）でブラウザ内推論する静的デモページ。"
+    content="kuzushiji-det-gnn 最良モデル（Gate 4 last_ema）の文字検出および 2 階層 GNN 読み順推定を ONNX Runtime Web（WebGPU / WASM）でブラウザ内推論する静的デモページ。"
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+JP:wght@400;500;600;700&display=swap"
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+JP:wght@400;500;600&family=Shippori+Mincho:wght@600&display=swap"
     rel="stylesheet"
   />
   <link rel="stylesheet" href="./styles.css" />
@@ -19,119 +20,172 @@
 </head>
 <body>
   <header class="topbar">
+    <a class="skip-link" href="#workspaceMain">メインワークスペースへ移動</a>
     <div class="topbar-inner">
-      <div class="brand-group">
-        <span class="brand-mark" aria-hidden="true">字</span>
-        <h1 class="brand-title">くずし字文字検出・読み順推定デモ</h1>
-        <p class="brand-scope">
-          Gate 4 最良モデル（<code>last_ema</code>・test 検出 F1 0.9838 / 行内次文字 0.9924 / マッチ列 τ 0.9088 / 異列 τ 0.9931）の全段ブラウザ内推論
-        </p>
+      <div class="topbar-main">
+        <div class="brand-group">
+          <span class="brand-mark" aria-hidden="true">字</span>
+          <h1 class="brand-title">くずし字文字検出・読み順推定</h1>
+          <p class="brand-scope">
+            Gate 4 <code>last_ema</code>・検出 F1 0.9838 / 行内次文字 0.9924 / 列 τ 0.9088
+          </p>
+        </div>
+        <div class="topbar-controls">
+          <button
+            type="button"
+            class="secondary-btn"
+            id="specOpenBtn"
+            aria-haspopup="dialog"
+            aria-controls="specDialog"
+            aria-label="モデル仕様と評価指標を表示"
+          >
+            <svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+              <rect x="2" y="6.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+              <rect x="2" y="10.5" width="12" height="3" rx="1" stroke="currentColor" stroke-width="1.4" />
+            </svg>
+            <span class="spec-btn-full">モデル仕様</span>
+            <span class="spec-btn-short" aria-hidden="true">仕様</span>
+          </button>
+        </div>
       </div>
-      <div class="runtime-readout" id="runtimeStatus" aria-live="polite">
-        <span class="status-dot is-loading" id="statusDot" aria-hidden="true"></span>
-        <span class="status-text" id="statusText">モデル待機中</span>
+      <div class="topbar-status">
+        <div class="runtime-readout" id="runtimeStatus" aria-live="polite">
+          <span class="status-dot is-loading" id="statusDot" aria-hidden="true"></span>
+          <span class="status-text" id="statusText">モデル待機中</span>
+        </div>
       </div>
     </div>
   </header>
 
-  <main class="workspace">
-    <aside class="control-rail" aria-label="推論設定と画像選択">
-      <section class="rail-section">
-        <h2 class="section-title">サンプル画像（test 分割）</h2>
-        <p class="section-desc">
-          未見テスト書籍（<code>kuzushiji-dataset-coco</code>）の 1536px 画像です。選択するとブラウザ内で文字検出と読み順推定を実行します。
-        </p>
-        <div class="sample-list" id="sampleList" role="radiogroup" aria-label="サンプル画像選択"></div>
-      </section>
-
-      <section class="rail-section">
-        <h2 class="section-title">手元の画像で試す</h2>
-        <div
-          class="dropzone"
-          id="dropzone"
-          tabindex="0"
-          role="button"
-          aria-label="画像ファイルを選択またはドラッグ＆ドロップ"
+  <main class="workspace" id="workspaceMain" tabindex="-1">
+    <aside
+      class="control-rail"
+      id="controlRail"
+      aria-label="推論設定と画像選択"
+      data-active-tab="source"
+    >
+      <div class="dock-tablist" role="tablist" aria-label="操作パネル切替">
+        <button
+          type="button"
+          class="dock-tab"
+          id="dockTabSource"
+          role="tab"
+          aria-selected="true"
+          aria-controls="dockPanelSource"
+          data-tab-target="source"
         >
-          <input
-            type="file"
-            id="fileInput"
-            accept="image/jpeg,image/png,image/webp"
-            hidden
-          />
-          <p class="dropzone-primary">画像をドラッグ＆ドロップ</p>
-          <p class="dropzone-secondary">またはクリックしてファイルを選択（JPEG / PNG / WebP・端末内で処理）</p>
+          画像入力
+        </button>
+        <button
+          type="button"
+          class="dock-tab"
+          id="dockTabParams"
+          role="tab"
+          aria-selected="false"
+          aria-controls="dockPanelParams"
+          data-tab-target="params"
+          tabindex="-1"
+        >
+          閾値・表示・状態
+        </button>
+      </div>
+
+      <div class="dock-body">
+        <div class="dock-group dock-group--source" id="dockPanelSource" data-tab-panel="source">
+          <section class="rail-section">
+            <h2 class="section-title">サンプル原稿（未見 test 書籍）</h2>
+            <div
+              class="sample-list"
+              id="sampleList"
+              role="radiogroup"
+              aria-label="サンプル画像選択"
+            ></div>
+          </section>
+
+          <section class="rail-section">
+            <h2 class="section-title">手元の画像で試す</h2>
+            <div
+              class="dropzone"
+              id="dropzone"
+              tabindex="0"
+              role="button"
+              aria-label="画像ファイルを選択またはドラッグ＆ドロップ"
+            >
+              <input
+                type="file"
+                id="fileInput"
+                accept="image/jpeg,image/png,image/webp"
+                hidden
+              />
+              <span class="dropzone-icon" aria-hidden="true">
+                <svg viewBox="0 0 20 20" fill="none">
+                  <path d="M10 13V4.5M10 4.5L6.5 8M10 4.5L13.5 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M3.5 13.5V15a1.5 1.5 0 001.5 1.5h10a1.5 1.5 0 001.5-1.5v-1.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+              <span class="dropzone-copy">
+                <span class="dropzone-primary">画像をドロップ、または選択</span>
+                <span class="dropzone-secondary">JPEG / PNG / WebP（端末内で完結）</span>
+              </span>
+            </div>
+          </section>
         </div>
-      </section>
 
-      <section class="rail-section">
-        <h2 class="section-title">検出・表示パラメータ</h2>
-        <div class="slider-row">
-          <div class="slider-header">
-            <label for="threshSlider" class="slider-label">スコア閾値</label>
-            <output for="threshSlider" id="threshValue" class="slider-value">0.50</output>
-          </div>
-          <input
-            type="range"
-            id="threshSlider"
-            min="0.10"
-            max="0.90"
-            step="0.01"
-            value="0.50"
-          />
-          <div class="slider-ticks">
-            <span>0.10</span>
-            <span>0.50（推奨）</span>
-            <span>0.90</span>
-          </div>
+        <div class="dock-group dock-group--params" id="dockPanelParams" data-tab-panel="params">
+          <section class="rail-section">
+            <h2 class="section-title">検出・表示パラメータ</h2>
+            <div class="slider-row">
+              <div class="slider-header">
+                <label for="threshSlider" class="slider-label">スコア閾値</label>
+                <output for="threshSlider" id="threshValue" class="slider-value">0.50</output>
+              </div>
+              <div class="slider-control" id="sliderControl" style="--slider-ratio: 0.5;">
+                <span class="slider-track-bg" aria-hidden="true">
+                  <span class="slider-track-fill"></span>
+                </span>
+                <input
+                  type="range"
+                  id="threshSlider"
+                  min="0.10"
+                  max="0.90"
+                  step="0.01"
+                  value="0.50"
+                />
+              </div>
+              <div class="slider-ticks" aria-hidden="true">
+                <span>0.10</span>
+                <span>0.50（推奨）</span>
+                <span>0.90</span>
+              </div>
+            </div>
+
+            <div class="toggle-row">
+              <label class="switch-label" for="toggleBoxes">
+                <span class="switch-text">検出枠</span>
+                <input type="checkbox" id="toggleBoxes" checked />
+              </label>
+              <label class="switch-label" for="toggleOrder">
+                <span class="switch-text">読み順番号</span>
+                <input type="checkbox" id="toggleOrder" checked />
+              </label>
+              <label class="switch-label" for="togglePath">
+                <span class="switch-text">読み順経路</span>
+                <input type="checkbox" id="togglePath" checked />
+              </label>
+              <label class="switch-label" for="toggleScores">
+                <span class="switch-text">スコア表示</span>
+                <input type="checkbox" id="toggleScores" />
+              </label>
+            </div>
+          </section>
+
+          <section class="rail-section rail-section--status">
+            <h2 class="section-title">実行環境</h2>
+            <p class="backend-note" id="backendNote">モデルを初期化しています...</p>
+          </section>
         </div>
-
-        <div class="toggle-row">
-          <label class="switch-label" for="toggleBoxes">
-            <input type="checkbox" id="toggleBoxes" checked />
-            <span>検出枠を表示</span>
-          </label>
-          <label class="switch-label" for="toggleOrder">
-            <input type="checkbox" id="toggleOrder" checked />
-            <span>読み順番号</span>
-          </label>
-          <label class="switch-label" for="togglePath">
-            <input type="checkbox" id="togglePath" checked />
-            <span>読み順経路</span>
-          </label>
-          <label class="switch-label" for="toggleScores">
-            <input type="checkbox" id="toggleScores" />
-            <span>スコア表示</span>
-          </label>
-        </div>
-      </section>
-
-      <section class="rail-section">
-        <h2 class="section-title">実行状態・バックエンド</h2>
-        <p class="backend-note" id="backendNote">モデルを初期化しています...</p>
-      </section>
-
-      <section class="rail-section spec-section">
-        <h2 class="section-title">モデル仕様</h2>
-        <dl class="spec-list">
-          <div class="spec-row">
-            <dt>検出部（Stage 1）</dt>
-            <dd>ConvNeXt-Small + FPN P2 + CenterNet（重み INT8 / 54.1 MB）</dd>
-          </div>
-          <div class="spec-row">
-            <dt>読み順部（Stage 2 &amp; 3）</dt>
-            <dd>文字 GATv2（3 層 4 head / 8.9 MB）＋列 Graph Transformer（2 層 4 head / 6.1 MB、FP32）</dd>
-          </div>
-          <div class="spec-row">
-            <dt>JS 処理（端末内）</dt>
-            <dd>RoIAlign (3×3)・k-NN (k=12) グラフ構築・文字チェイン復号・列ビーム探索 (beam=8)</dd>
-          </div>
-          <div class="spec-row">
-            <dt>前処理・後処理</dt>
-            <dd>長辺 1536px・32 の倍数パディング・上限 1280 字・NMS IoU 0.45</dd>
-          </div>
-        </dl>
-      </section>
+      </div>
     </aside>
 
     <section class="stage-column" aria-label="検出・読み順結果プレビュー">
@@ -159,13 +213,13 @@
               <dd id="metricTensor">-</dd>
             </div>
           </dl>
-          <button type="button" class="action-btn" id="rerunBtn" disabled>再推論</button>
+          <button type="button" class="action-btn" id="rerunBtn" disabled>
+            <svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13 8a5 5 0 11-1.35-3.42M13 2.75v2.75h-2.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>再推論</span>
+          </button>
         </div>
-      </div>
-
-      <div class="stage-subbar">
-        <span class="hover-info" id="hoverInfo">ボックスにカーソルを合わせると読み順・列番号・スコアを表示します</span>
-        <span class="timing-breakdown" id="timingBreakdown"></span>
       </div>
 
       <div class="stage-viewport" id="stageViewport">
@@ -183,10 +237,69 @@
           </div>
         </div>
       </div>
+
+      <div class="stage-subbar">
+        <span class="hover-info" id="hoverInfo">ボックスにカーソルを合わせると読み順・列番号・スコアを表示します</span>
+        <span class="timing-breakdown" id="timingBreakdown"></span>
+      </div>
     </section>
   </main>
 
+  <dialog class="spec-dialog" id="specDialog" aria-labelledby="specDialogTitle">
+    <div class="spec-dialog-inner">
+      <div class="spec-dialog-header">
+        <h2 class="spec-dialog-title" id="specDialogTitle">モデル仕様・評価指標（Gate 4 last_ema）</h2>
+        <button
+          type="button"
+          class="secondary-btn spec-close-btn"
+          id="specCloseBtn"
+          aria-label="モデル仕様ダイアログを閉じる"
+          autofocus
+        >
+          閉じる
+        </button>
+      </div>
+      <div class="spec-kpi-grid" aria-label="未見テスト評価指標">
+        <div class="spec-kpi">
+          <span class="spec-kpi-label">検出 F1</span>
+          <span class="spec-kpi-val">0.9838</span>
+        </div>
+        <div class="spec-kpi">
+          <span class="spec-kpi-label">行内次文字</span>
+          <span class="spec-kpi-val">0.9924</span>
+        </div>
+        <div class="spec-kpi">
+          <span class="spec-kpi-label">マッチ列 τ</span>
+          <span class="spec-kpi-val">0.9088</span>
+        </div>
+        <div class="spec-kpi">
+          <span class="spec-kpi-label">異列 τ</span>
+          <span class="spec-kpi-val">0.9931</span>
+        </div>
+      </div>
+      <dl class="spec-list">
+        <div class="spec-row">
+          <dt>検出部（Stage 1）</dt>
+          <dd>ConvNeXt-Small + FPN P2 + CenterNet（重み INT8 / 54.1 MB）</dd>
+        </div>
+        <div class="spec-row">
+          <dt>読み順部（Stage 2 &amp; 3）</dt>
+          <dd>文字 GATv2（3 層 4 head / 8.9 MB）＋列 Graph Transformer（2 層 4 head / 6.1 MB、FP32）</dd>
+        </div>
+        <div class="spec-row">
+          <dt>JS 処理（端末内）</dt>
+          <dd>RoIAlign (3×3)・k-NN (k=12) グラフ構築・文字チェイン復号・列ビーム探索 (beam=8)</dd>
+        </div>
+        <div class="spec-row">
+          <dt>前処理・後処理</dt>
+          <dd>長辺 1536px・32 の倍数パディング・上限 1280 字・NMS IoU 0.45</dd>
+        </div>
+      </dl>
+    </div>
+  </dialog>
+
   <script src="./reading_order.js"></script>
   <script src="./app.js"></script>
+  <script src="./ui.js" defer></script>
 </body>
 </html>
