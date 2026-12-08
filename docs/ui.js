@@ -42,23 +42,42 @@
     }
   }
 
-  tabs.forEach((tab, idx) => {
-    tab.addEventListener('click', () => {
-      activateTab(tab.dataset.tabTarget, false);
+  const sourceTabs = Array.from(document.querySelectorAll('.source-tab[data-source-tab]'));
+  const sourcePanes = Array.from(document.querySelectorAll('[data-source-pane]'));
+
+  function activateSourceTab(mode, moveFocus = false) {
+    if (!sourceTabs.some((tab) => tab.dataset.sourceTab === mode)) return;
+    rail.dataset.sourceMode = mode;
+    for (const pane of sourcePanes) {
+      pane.hidden = pane.dataset.sourcePane !== mode;
+    }
+    for (const tab of sourceTabs) {
+      const active = tab.dataset.sourceTab === mode;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      if (active && moveFocus) tab.focus();
+    }
+  }
+
+  function bindTabKeys(group, targetKey, activate) {
+    group.forEach((tab, idx) => {
+      tab.addEventListener('click', () => activate(tab.dataset[targetKey]));
+      tab.addEventListener('keydown', (e) => {
+        let nextIdx;
+        if (e.key === 'ArrowRight') nextIdx = (idx + 1) % group.length;
+        else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + group.length) % group.length;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = group.length - 1;
+        else return;
+        e.preventDefault();
+        activate(group[nextIdx].dataset[targetKey], true);
+      });
     });
-    tab.addEventListener('keydown', (e) => {
-      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') {
-        return;
-      }
-      e.preventDefault();
-      let nextIdx = idx;
-      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
-      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
-      else if (e.key === 'Home') nextIdx = 0;
-      else if (e.key === 'End') nextIdx = tabs.length - 1;
-      activateTab(tabs[nextIdx].dataset.tabTarget, true);
-    });
-  });
+  }
+
+  bindTabKeys(tabs, 'tabTarget', activateTab);
+  bindTabKeys(sourceTabs, 'sourceTab', activateSourceTab);
+  window.KuzushijiUI = { activateDockTab: activateTab, activateSourceTab };
 
   // Custom studio range slider fill sync (compositor-only transform: scaleX)
   const threshSlider = document.getElementById('threshSlider');

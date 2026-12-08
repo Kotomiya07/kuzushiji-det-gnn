@@ -64,6 +64,8 @@
       id="controlRail"
       aria-label="推論設定と画像選択"
       data-active-tab="source"
+      data-source-mode="local"
+      data-iiif-manifest="closed"
     >
       <div class="dock-tablist" role="tablist" aria-label="操作パネル切替">
         <button
@@ -93,43 +95,227 @@
 
       <div class="dock-body">
         <div class="dock-group dock-group--source" id="dockPanelSource" data-tab-panel="source">
-          <section class="rail-section">
-            <h2 class="section-title">サンプル原稿（未見 test 書籍）</h2>
-            <div
-              class="sample-list"
-              id="sampleList"
-              role="radiogroup"
-              aria-label="サンプル画像選択"
-            ></div>
-          </section>
-
-          <section class="rail-section">
-            <h2 class="section-title">手元の画像で試す</h2>
-            <div
-              class="dropzone"
-              id="dropzone"
-              tabindex="0"
-              role="button"
-              aria-label="画像ファイルを選択またはドラッグ＆ドロップ"
+          <div class="source-switcher" id="sourceSwitcher" role="tablist" aria-label="画像入力ソース切替">
+            <button
+              type="button"
+              class="source-tab"
+              id="sourceTabLocal"
+              role="tab"
+              aria-selected="true"
+              aria-controls="sourcePaneLocal"
+              data-source-tab="local"
             >
-              <input
-                type="file"
-                id="fileInput"
-                accept="image/jpeg,image/png,image/webp"
-                hidden
-              />
-              <span class="dropzone-icon" aria-hidden="true">
-                <svg viewBox="0 0 20 20" fill="none">
-                  <path d="M10 13V4.5M10 4.5L6.5 8M10 4.5L13.5 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-                  <path d="M3.5 13.5V15a1.5 1.5 0 001.5 1.5h10a1.5 1.5 0 001.5-1.5v-1.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-              </span>
-              <span class="dropzone-copy">
-                <span class="dropzone-primary">画像をドロップ、または選択</span>
-                <span class="dropzone-secondary">JPEG / PNG / WebP（端末内で完結）</span>
-              </span>
+              <span class="source-tab-full">サンプル・手元</span>
+              <span class="source-tab-short">標準・手元</span>
+            </button>
+            <button
+              type="button"
+              class="source-tab"
+              id="sourceTabIiif"
+              role="tab"
+              aria-selected="false"
+              aria-controls="sourcePaneIiif"
+              data-source-tab="iiif"
+              tabindex="-1"
+            >
+              IIIF / URL
+            </button>
+          </div>
+
+          <div
+            class="source-pane"
+            id="sourcePaneLocal"
+            role="tabpanel"
+            aria-labelledby="sourceTabLocal"
+            data-source-pane="local"
+          >
+            <section class="rail-section">
+              <h2 class="section-title">サンプル原稿（未見 test 書籍）</h2>
+              <div
+                class="sample-list"
+                id="sampleList"
+                role="radiogroup"
+                aria-label="サンプル画像選択"
+              ></div>
+            </section>
+
+            <section class="rail-section">
+              <h2 class="section-title">手元の画像で試す</h2>
+              <div
+                class="dropzone"
+                id="dropzone"
+                tabindex="0"
+                role="button"
+                aria-label="画像ファイルを選択またはドラッグ＆ドロップ"
+              >
+                <input
+                  type="file"
+                  id="fileInput"
+                  accept="image/jpeg,image/png,image/webp"
+                  hidden
+                />
+                <span class="dropzone-icon" aria-hidden="true">
+                  <svg viewBox="0 0 20 20" fill="none">
+                    <path d="M10 13V4.5M10 4.5L6.5 8M10 4.5L13.5 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M3.5 13.5V15a1.5 1.5 0 001.5 1.5h10a1.5 1.5 0 001.5-1.5v-1.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </span>
+                <span class="dropzone-copy">
+                  <span class="dropzone-primary">画像をドロップ、または選択</span>
+                  <span class="dropzone-secondary">JPEG / PNG / WebP（端末内で完結）</span>
+                </span>
+              </div>
+            </section>
+          </div>
+
+          <div
+            class="source-pane source-pane--iiif"
+            id="sourcePaneIiif"
+            role="tabpanel"
+            aria-labelledby="sourceTabIiif"
+            data-source-pane="iiif"
+            hidden
+          >
+            <form class="iiif-form" id="iiifForm" novalidate>
+              <label class="section-title iiif-form-label" for="iiifUrlInput">
+                IIIF マニフェスト / info.json / 画像 URL
+              </label>
+              <div class="iiif-input-row">
+                <div class="iiif-field-wrap" id="iiifFieldWrap">
+                  <input
+                    type="url"
+                    inputmode="url"
+                    id="iiifUrlInput"
+                    class="iiif-url-input"
+                    name="iiifUrl"
+                    autocomplete="url"
+                    autocapitalize="off"
+                    autocorrect="off"
+                    spellcheck="false"
+                    placeholder="https://.../manifest.json または画像 URL"
+                    aria-describedby="iiifFormatNote"
+                    aria-invalid="false"
+                  />
+                  <button
+                    type="button"
+                    class="iiif-clear-btn"
+                    id="iiifClearBtn"
+                    aria-label="入力した URL をクリア"
+                    hidden
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                    </svg>
+                  </button>
+                </div>
+                <button type="submit" class="action-btn iiif-load-btn" id="iiifLoadBtn">
+                  読込
+                </button>
+              </div>
+            </form>
+
+            <div class="iiif-status" id="iiifStatus" role="status" aria-live="polite" hidden>
+              <span class="iiif-status-dot" aria-hidden="true"></span>
+              <span class="iiif-status-text" id="iiifStatusText"></span>
             </div>
-          </section>
+
+            <div class="iiif-error" id="iiifError" role="alert" hidden>
+              <p class="iiif-error-text" id="iiifErrorText"></p>
+            </div>
+
+            <div class="iiif-empty-hint" id="iiifEmptyHint">
+              <p class="iiif-format-note" id="iiifFormatNote">
+                Presentation v2・v3 / Image API / 画像直リンクに対応（CORS 許可資料を直接取得）
+              </p>
+              <div class="iiif-preset-grid" role="group" aria-label="動作確認用の古典籍 IIIF サンプル">
+                <button
+                  type="button"
+                  class="secondary-btn iiif-preset-btn"
+                  data-iiif-preset="https://codh.rois.ac.jp/pmjt/book/200003076/manifest.json"
+                >
+                  例: 好色一代男（CODH）
+                </button>
+                <button
+                  type="button"
+                  class="secondary-btn iiif-preset-btn"
+                  data-iiif-preset="https://dl.ndl.go.jp/api/iiif/2536303/manifest.json"
+                >
+                  例: 長崎土産（国会図書館）
+                </button>
+              </div>
+            </div>
+
+            <section
+              class="iiif-manifest-panel"
+              id="iiifManifestPanel"
+              aria-labelledby="iiifManifestLabel"
+              hidden
+            >
+              <div class="iiif-manifest-head">
+                <div class="iiif-manifest-titles">
+                  <h3 class="iiif-manifest-label" id="iiifManifestLabel"></h3>
+                  <p class="iiif-manifest-meta" id="iiifManifestMeta"></p>
+                </div>
+                <button
+                  type="button"
+                  class="secondary-btn iiif-close-btn"
+                  id="iiifCloseManifestBtn"
+                  aria-label="マニフェストを閉じて URL 入力に戻る"
+                >
+                  解除
+                </button>
+              </div>
+
+              <div class="iiif-pager" role="group" aria-label="ページ移動">
+                <button
+                  type="button"
+                  class="secondary-btn iiif-nav-btn"
+                  id="iiifPrevBtn"
+                  aria-label="前のページへ"
+                >
+                  <svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M10 3.5L5.5 8 10 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span class="iiif-pager-label">前頁</span>
+                </button>
+
+                <div class="iiif-page-jump">
+                  <label class="sr-only" for="iiifPageInput">移動先ページ番号</label>
+                  <input
+                    type="number"
+                    inputmode="numeric"
+                    id="iiifPageInput"
+                    class="iiif-page-input"
+                    min="1"
+                    max="1"
+                    step="1"
+                    value="1"
+                    aria-label="ページ番号"
+                  />
+                  <span class="iiif-page-total" id="iiifPageTotal">/ 1</span>
+                </div>
+
+                <button
+                  type="button"
+                  class="secondary-btn iiif-nav-btn"
+                  id="iiifNextBtn"
+                  aria-label="次のページへ"
+                >
+                  <span class="iiif-pager-label">次頁</span>
+                  <svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+              </div>
+
+              <div
+                class="iiif-canvas-list"
+                id="iiifCanvasList"
+                role="list"
+                aria-label="マニフェストのページ一覧"
+              ></div>
+            </section>
+          </div>
         </div>
 
         <div class="dock-group dock-group--params" id="dockPanelParams" data-tab-panel="params">
@@ -301,5 +487,6 @@
   <script src="./reading_order.js"></script>
   <script src="./app.js"></script>
   <script src="./ui.js" defer></script>
+  <script src="./iiif.js" defer></script>
 </body>
 </html>

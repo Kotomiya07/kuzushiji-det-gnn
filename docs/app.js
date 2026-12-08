@@ -1137,14 +1137,68 @@
     } finally {
       state.isRunning = false;
       el.rerunBtn.disabled = false;
+      startPendingExternalLoad();
     }
   }
 
-  function loadImageFromUrl(src, meta) {
+  let pendingExternalLoad = null;
+  let isLoadingImage = false;
+
+  function takePendingExternalLoad() {
+    const next = pendingExternalLoad;
+    pendingExternalLoad = null;
+    next?.signal?.removeEventListener('abort', next.cancel);
+    return next;
+  }
+
+  function startPendingExternalLoad() {
+    if (isImageBusy()) return;
+    const next = takePendingExternalLoad();
+    if (next) next.resolve(next.load());
+  }
+
+  function queueImageLoad(load, signal) {
+    takePendingExternalLoad()?.resolve({ superseded: true });
+    return new Promise((resolve) => {
+      const cancel = () => takePendingExternalLoad()?.resolve({ superseded: true });
+      pendingExternalLoad = { load, signal, resolve, cancel };
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
+  }
+
+  function isImageBusy() {
+    return isLoadingImage || state.isRunning;
+  }
+
+  async function loadSourceImage(src, meta, signal) {
+    isLoadingImage = true;
+    const wasDisabled = el.rerunBtn.disabled;
+    el.rerunBtn.disabled = true;
+    try {
+      await loadImageFromUrl(src, meta, signal);
+    } finally {
+      isLoadingImage = false;
+      el.rerunBtn.disabled = wasDisabled;
+    }
+  }
+
+  function loadImageFromUrl(src, meta, signal) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.decoding = 'async';
+      const cancel = () => {
+        img.onload = null;
+        img.onerror = null;
+        img.removeAttribute('src');
+        reject(signal.reason);
+      };
+      if (signal?.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      signal?.addEventListener('abort', cancel, { once: true });
       img.onload = () => {
+        signal?.removeEventListener('abort', cancel);
         state.currentImage = img;
         state.currentMeta = meta;
         state.cachedPage = null;
@@ -1158,47 +1212,80 @@
         renderCanvas();
         resolve(img);
       };
-      img.onerror = () => reject(new Error(`画像の読み込みに失敗しました: ${src}`));
+      img.onerror = () => {
+        signal?.removeEventListener('abort', cancel);
+        reject(new Error(`画像の読み込みに失敗しました: ${src}`));
+      };
       img.src = src;
     });
   }
 
-  async function selectSample(sample) {
+  async function selectSample(sample, notify = true) {
+    if (notify) {
+      window.dispatchEvent(new CustomEvent('kuzushiji:sourcechange', {
+        detail: { kind: 'sample', sampleId: sample.id },
+      }));
+    }
+    if (isImageBusy()) return queueImageLoad(() => selectSample(sample, false));
     state.selectedSampleId = sample.id;
     updateSampleRadioUI();
     try {
-      await loadImageFromUrl(sample.src, {
-        title: sample.title,
-        source: sample.meta,
-      });
+      await loadSourceImage(sample.src, { title: sample.title, source: sample.meta });
       await runInferenceOnCurrentImage();
     } catch (err) {
       showOverlay('画像読込エラー', err.message || String(err));
+      startPendingExternalLoad();
     }
   }
 
-  async function handleUserFile(file) {
-    if (!file) return;
+  async function handleUserFile(file, customMeta = null, signal, notify = true) {
+    if (!file || signal?.aborted) return { superseded: true };
     if (!file.type.startsWith('image/')) {
       showOverlay('未対応のファイル形式です', 'JPEG・PNG・WebP などの画像ファイルを選択してください。');
       return;
     }
-    if (state.objectUrl) {
-      URL.revokeObjectURL(state.objectUrl);
+    const kind = customMeta?.kind || 'file';
+    if (notify && kind === 'file') {
+      window.dispatchEvent(new CustomEvent('kuzushiji:sourcechange', { detail: { kind } }));
     }
-    state.objectUrl = URL.createObjectURL(file);
-    state.selectedSampleId = null;
-    updateSampleRadioUI();
+    if (isImageBusy()) {
+      return queueImageLoad(() => handleUserFile(file, customMeta, signal, false), signal);
+    }
     try {
-      await loadImageFromUrl(state.objectUrl, {
-        title: file.name,
-        source: `ローカル画像（${(file.size / 1024).toFixed(1)} KB）`,
-      });
+      if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
+      state.objectUrl = URL.createObjectURL(file);
+      await loadSourceImage(state.objectUrl, {
+        title: customMeta?.title || file.name,
+        source: customMeta?.source || `ローカル画像（${(file.size / 1024).toFixed(1)} KB）`,
+      }, signal);
+      state.selectedSampleId = null;
+      updateSampleRadioUI();
+      if (kind !== 'file') {
+        window.dispatchEvent(new CustomEvent('kuzushiji:sourcechange', { detail: { kind } }));
+      }
       await runInferenceOnCurrentImage();
     } catch (err) {
+      if (signal?.aborted) return { superseded: true };
       showOverlay('画像読込エラー', err.message || String(err));
+      return { failed: true };
+    } finally {
+      startPendingExternalLoad();
     }
   }
+
+  window.KuzushijiImageIngress = {
+    loadBlob(blob, meta = {}) {
+      const mime = blob.type.startsWith('image/') ? blob.type : 'image/jpeg';
+      const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+      const file = new File([blob], meta.fileName || `iiif_page.${ext}`, { type: mime });
+      return handleUserFile(file, {
+        kind: meta.kind || 'iiif',
+        title: meta.title || file.name,
+        source: meta.source || 'IIIF / URL 画像',
+      }, meta.signal);
+    },
+    isBusy: isImageBusy,
+  };
 
   function updateSampleRadioUI() {
     const buttons = el.sampleList.querySelectorAll('.sample-option');
@@ -1240,11 +1327,7 @@
       btn.appendChild(thumb);
       btn.appendChild(info);
 
-      btn.addEventListener('click', () => {
-        if (!state.isRunning) {
-          selectSample(s);
-        }
-      });
+      btn.addEventListener('click', () => selectSample(s));
       el.sampleList.appendChild(btn);
     }
   }
