@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>くずし字文字検出・読み順推定デモ | kuzushiji-det-gnn (Run 1 last_ema)</title>
+  <title>くずし字文字検出・読み順推定デモ | kuzushiji-det-gnn (Gate 4 last_ema)</title>
   <meta
     name="description"
-    content="kuzushiji-det-gnn 現状最良モデル（Run 1 last_ema）の文字検出および 2 階層 GNN 読み順推定を ONNX Runtime Web（WebGPU / WASM）でブラウザ内推論する静的デモページ。"
+    content="kuzushiji-det-gnn 現状最良モデル（Gate 4 last_ema）の文字検出および 2 階層 GNN 読み順推定を ONNX Runtime Web（WebGPU / WASM）でブラウザ内推論する静的デモページ。"
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -24,7 +24,7 @@
         <span class="brand-mark" aria-hidden="true">字</span>
         <h1 class="brand-title">くずし字文字検出・読み順推定デモ</h1>
         <p class="brand-scope">
-          Run 1 最良モデル（<code>last_ema</code>・test 検出 F1 0.9796 / 行内次文字 0.9908 / 異列 τ 0.9916）の全段ブラウザ内推論
+          Gate 4 最良モデル（<code>last_ema</code>・test 検出 F1 0.9838 / 行内次文字 0.9924 / マッチ列 τ 0.9088 / 異列 τ 0.9931）の全段ブラウザ内推論
         </p>
       </div>
       <div class="runtime-readout" id="runtimeStatus" aria-live="polite">
@@ -120,7 +120,7 @@
           </div>
           <div class="spec-row">
             <dt>読み順部（Stage 2 &amp; 3）</dt>
-            <dd>文字 GATv2（3 層 4 head / 8.9 MB）＋列 Graph Transformer（2 層 4 head / 6.2 MB、FP32）</dd>
+            <dd>文字 GATv2（3 層 4 head / 8.9 MB）＋列 Graph Transformer（2 層 4 head / 6.1 MB、FP32）</dd>
           </div>
           <div class="spec-row">
             <dt>JS 処理（端末内）</dt>
