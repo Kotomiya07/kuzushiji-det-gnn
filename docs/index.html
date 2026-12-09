@@ -16,7 +16,6 @@
     rel="stylesheet"
   />
   <link rel="stylesheet" href="./styles.css" />
-  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.js"></script>
 </head>
 <body>
   <header class="topbar">
@@ -475,7 +474,7 @@
         </div>
         <div class="spec-row">
           <dt>前処理・後処理</dt>
-          <dd>長辺 1536px・32 の倍数パディング・上限 1280 字・NMS IoU 0.45</dd>
+          <dd>長辺 1536px（モバイルは 1280px）・32 の倍数パディング・上限 1280 字・NMS IoU 0.45</dd>
         </div>
       </dl>
     </div>
