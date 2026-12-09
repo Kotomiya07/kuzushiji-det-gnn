@@ -1182,6 +1182,12 @@ input[type="range"]::-moz-range-thumb {
 }
 
 /* ================= Backend Runtime Note ================= */
+.backend-retry-btn {
+  margin-top: var(--s-2);
+  width: fit-content;
+  max-width: 100%;
+  min-height: 44px;
+}
 .backend-note {
   margin: 0;
   min-width: 0;
@@ -1685,6 +1691,16 @@ input[type="range"]::-moz-range-thumb {
     gap: var(--s-3);
     padding-top: var(--s-2);
     border-top: 1px solid var(--border);
+  }
+
+  .dock-group--params > .rail-section--status:has(.backend-retry-btn:not([hidden])) {
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .rail-section--status .backend-retry-btn {
+    margin-top: 0;
+    flex-shrink: 0;
   }
 
   .rail-section--status .section-title {
