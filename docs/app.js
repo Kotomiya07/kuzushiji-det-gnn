@@ -10,7 +10,8 @@
  *   Stage 3 (ONNX FP32):  ColumnPooling + 2-layer 4-head Column Graph Transformer -> col_trans_logits, col_order_a
  *   JS Glue:              BigInt beam search (beam_width=8) -> full page reading order
  *
- * モバイルでも WebGPU を優先します。GPU 操作中の異常終了を検知したら、再試行を選ぶまで WASM に固定します。
+ * デスクトップは WebGPU を優先します。モバイル環境（iOS / iPadOS / Android）では WebGPU を試みず WASM（CPU）で実行します。
+ * 既存の GPU クラッシュ検知安全網と実行先表示は WebGL 化フェーズでも流用できるよう保持しています。
  * Graceful degradation: if reading-order sessions fail, detection-only boxes remain fully functional.
  */
 (() => {
@@ -39,6 +40,8 @@
   const PINNED_NOTE = 'WASM 固定: 前回の WebGPU 操作中にタブが異常終了したと判断しました。「WebGPU を再試行」から解除できます。';
   const STORAGE_BLOCKED_REASON = '端末ストレージへクラッシュ検知記録を保存できないため、WASM（CPU）で実行します';
   const OTHER_TAB_REASON = '別タブで WebGPU を実行中のため、このタブでは一時的に WASM で実行します';
+  const MOBILE_WEBGPU_DISABLED_REASON = 'モバイル環境では安定性のため WebGPU を使用せず WASM（CPU）で実行します';
+  const ENABLE_MOBILE_WEBGPU = false;
   /** @typedef {'det' | 'charGnn' | 'colTf'} Stage */
   /** @typedef {'localStorage' | 'sessionStorage'} GuardStorageName */
   /** @typedef {{status: 'inflight' | 'ok' | 'pinned_wasm' | 'cleared', stage?: Stage | 'probe', tabId?: string, opId?: string, pinId?: string, ts?: number, prevOk?: boolean}} GuardRecord */
@@ -70,8 +73,10 @@
     let webGpuPinnedWasm = false;
     let webGpuPinnedId = '';
     let webGpuPinnedTs = 0;
-    let webGpuDisabledReason = forceWasmParam ? 'URL の指定により WASM（CPU）で実行します' : '';
-    if (isMobile) {
+    let webGpuDisabledReason = forceWasmParam
+      ? 'URL の指定により WASM（CPU）で実行します'
+      : (isMobile && !ENABLE_MOBILE_WEBGPU ? MOBILE_WEBGPU_DISABLED_REASON : '');
+    if (isMobile && ENABLE_MOBILE_WEBGPU) {
       const localWritable = Boolean(testGuardStorageWritable('localStorage'));
       const sessionWritable = Boolean(testGuardStorageWritable('sessionStorage'));
       webGpuStorageBlocked = !localWritable && !sessionWritable;
@@ -133,7 +138,7 @@
       if (webGpuPinnedWasm) webGpuDisabledReason = PINNED_NOTE;
       else if (webGpuStorageBlocked && !forceWasmParam) webGpuDisabledReason = STORAGE_BLOCKED_REASON;
     }
-    const allowWebGpu = !webGpuDisabledReason;
+    const allowWebGpu = !(isMobile && !ENABLE_MOBILE_WEBGPU) && !webGpuDisabledReason;
     let wasmNumThreads = 1;
     if (!isIOS && self.crossOriginIsolated) {
       if (!isMobile) wasmNumThreads = Math.min(4, navigator.hardwareConcurrency || 4);
@@ -795,7 +800,7 @@
     if (pinned) {
       setStatus('wasm', PINNED_STATUS);
     } else if (!det) {
-      const mode = ENV.allowWebGpu ? 'WebGPU 既定' : 'WASM 指定';
+      const mode = ENV.allowWebGpu ? 'WebGPU 既定' : (ENV.forceWasmParam ? 'WASM 指定' : 'WASM 既定');
       setStatus(ENV.allowWebGpu ? 'loading' : 'wasm', `待機中（${mode}・推論時にモデル読込）`);
       if (ENV.webGpuDisabledReason) notes.push(`${ENV.webGpuDisabledReason}。`);
     } else if (detectionOnly) {
@@ -813,7 +818,10 @@
       setStatus('webgpu', allReady ? 'WebGPU 稼働中（全段 GPU）' : 'WebGPU 稼働中');
       notes.push(allReady ? '検出・読み順推定の全段を WebGPU で実行します。' : '初期化済みのモデルは WebGPU で実行します。');
     } else {
-      setStatus('wasm', ENV.forceWasmParam ? 'WASM（CPU・URL 指定）' : 'WASM（CPU フォールバック）');
+      setStatus(
+        'wasm',
+        ENV.forceWasmParam ? 'WASM（CPU・URL 指定）' : (ENV.isMobile ? 'WASM（CPU・モバイル）' : 'WASM（CPU フォールバック）')
+      );
     }
     if (!det) notes.push('モデルは初回推論時に読み込みます。');
     if (detectionOnly) notes.push(`読み順推定を利用できないため、検出枠だけを表示します（${state.readingOrderError}）。`);
@@ -1011,7 +1019,9 @@
   function probeWebGpuOnce() {
     if (!webGpuProbePromise) {
       webGpuProbePromise = (async () => {
-        if (!ENV.allowWebGpu) return { available: false, reason: ENV.webGpuDisabledReason };
+        if (!ENV.allowWebGpu || (ENV.isMobile && !ENABLE_MOBILE_WEBGPU)) {
+          return { available: false, reason: ENV.webGpuDisabledReason };
+        }
         try {
           assertPageActive();
           const gpu = navigator.gpu;
@@ -1162,7 +1172,8 @@
         showOverlay(`${label} を読み込んでいます`, '実行環境とモデルデータを準備中...', basePct);
         const webGpuProbe = await probeWebGpuOnce();
         assertPageActive();
-        const canUseWebGpuNow = webGpuProbe.available && webGpuDevice && !webGpuFailureReason;
+        const canUseWebGpuNow = !(ENV.isMobile && !ENABLE_MOBILE_WEBGPU) &&
+          webGpuProbe.available && webGpuDevice && !webGpuFailureReason;
         await ensureOrtLoaded(canUseWebGpuNow ? 'ort.webgpu.min.js' : 'ort.wasm.min.js');
         assertPageActive();
         const bytes = await fetchModelWithProgress(MODEL_URLS[key], label, basePct, spanPct);
