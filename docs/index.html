@@ -7,7 +7,7 @@
   <title>くずし字文字検出・読み順推定デモ | kuzushiji-det-gnn v0.1.0</title>
   <meta
     name="description"
-    content="kuzushiji-det-gnn v0.1.0 の文字検出および 2 階層 GNN 読み順推定をブラウザ内で推論する静的デモページ。デスクトップは ONNX Runtime Web（WebGPU / WASM）、モバイルは TensorFlow.js（WebGL 2）で実行し、利用できない場合は WASM に切り替えます。"
+    content="kuzushiji-det-gnn v0.1.0 の文字検出および 2 階層 GNN 読み順推定をブラウザ内で推論する静的デモページ。iPhone・iPad は WASM、Android は WebGL 2、デスクトップは WebGPU を標準で使用します。"
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -484,7 +484,7 @@
         </div>
         <div class="spec-row">
           <dt>実行環境</dt>
-          <dd>デスクトップ: ONNX Runtime Web（WebGPU、不可なら WASM）／モバイル: TensorFlow.js 4.22.0（WebGL 2・FP32 演算、不可・異常時は ONNX Runtime Web の WASM）</dd>
+          <dd>iPhone・iPad は WASM（CPU）が既定です。WebGL 2 を試すには URL の末尾に <code>?webgl=1</code> を付けます。Android は WebGL 2（TensorFlow.js 4.22.0・FP32）、デスクトップは WebGPU が既定です。GPU を利用できない場合は ONNX Runtime Web の WASM に切り替えます。</dd>
         </div>
         <div class="spec-row">
           <dt>JS 処理（端末内）</dt>

@@ -76,7 +76,8 @@
   const WEBGL_OTHER_TAB_REASON = '別タブで WebGL を実行中のため、このタブでは一時的に WASM で実行します';
   const WEBGL_CONTEXT_LOST_REASON = 'WebGL コンテキストを喪失したため、以後は WASM（CPU）で実行します';
   const URL_FORCED_WASM_REASON = 'URL の指定により WASM（CPU）で実行します';
-  const MOBILE_WEBGL_NOTE = 'モバイル環境では WebGPU を使用せず、WebGL 2（TensorFlow.js）で実行します。WebGL を利用できない場合は WASM（CPU）へ自動で切り替えます。';
+  const IOS_WASM_REASON = 'iOS・iPadOS では標準で WASM（CPU）を使用します';
+  const MOBILE_WEBGL_NOTE = 'WebGL 2（TensorFlow.js）で実行します。WebGL を利用できない場合は WASM（CPU）へ自動で切り替えます。';
   /** @typedef {'det' | 'charGnn' | 'colTf'} Stage */
   /** @typedef {'localStorage' | 'sessionStorage'} GuardStorageName */
   /** @typedef {{status: 'inflight' | 'ok' | 'pinned_wasm' | 'cleared', stage?: Stage | 'probe' | 'backend', tabId?: string, opId?: string, pinId?: string, ts?: number, prevOk?: boolean, reason?: string}} GuardRecord */
@@ -131,13 +132,15 @@
     const params = new URLSearchParams(window.location.search);
     const forceWasmParam = params.get('webgpu') === '0' || params.get('wasm') === '1' ||
       (isMobile && params.get('webgl') === '0');
+    const iosWasmDefault = isIOS && !forceWasmParam && params.get('webgl') !== '1';
     // モバイルに WebGPU の候補や旧 WebGPU 保護記録への経路を作らない。
     const allowWebGpu = !isMobile && !forceWasmParam;
     const webGpuDisabledReason = forceWasmParam ? URL_FORCED_WASM_REASON :
       (isMobile ? MOBILE_WEBGPU_DISABLED_REASON : '');
-    const webGlGuard = isMobile
+    // 通常の iOS 起動では WebGL 用のロックや保護記録に触れない。明示指定時は全保護を適用する。
+    const webGlGuard = isMobile && !iosWasmDefault
       ? await initWebGlGuard(forceWasmParam)
-      : { pinned: false, pinId: '', pinTs: 0, storageBlocked: false, reason: '' };
+      : { pinned: false, pinId: '', pinTs: 0, storageBlocked: false, reason: iosWasmDefault ? IOS_WASM_REASON : '' };
     let wasmNumThreads = 1;
     if (!isIOS && self.crossOriginIsolated) {
       if (!isMobile) wasmNumThreads = Math.min(4, navigator.hardwareConcurrency || 4);
@@ -150,6 +153,7 @@
       maxMobilePixels: MAX_MOBILE_PIXELS,
       allowWebGpu,
       forceWasmParam,
+      iosWasmDefault,
       // 以前の診断を読むクライアントのため、無効な旧設定も値だけ残す。
       webGpuPinnedWasm: false,
       webGpuPinnedId: '',
@@ -327,6 +331,7 @@
     if (url.searchParams.get('webgl') === '0') url.searchParams.delete('webgl');
     if (url.searchParams.get('webgpu') === '0') url.searchParams.delete('webgpu');
     if (url.searchParams.get('wasm') === '1') url.searchParams.delete('wasm');
+    if (isIOS) url.searchParams.set('webgl', '1');
     if (url.href !== window.location.href) window.location.replace(url.href);
     else window.location.reload();
   }
@@ -786,7 +791,7 @@
     const allReady = stages.length === STAGES.length && providers.every(Boolean);
     const pinned = webGl.pinned;
     const pinnedNote = webGl.pinNote;
-    const gpuDefault = ENV.allowWebGpu ? 'WebGPU 既定' : (canStillUseWebGl() ? 'WebGL 既定' : '');
+    const gpuMode = ENV.allowWebGpu ? 'WebGPU 既定' : (canStillUseWebGl() ? (ENV.isIOS ? 'WebGL 指定' : 'WebGL 既定') : '');
     const isCompactLandscape = Boolean(compactLandscapeQuery?.matches);
     const stageSummary = STAGES.map((key) => {
       const outcome = outcomes?.[key];
@@ -810,7 +815,7 @@
         ? (isCompactLandscape ? 'WGL/CPU' : 'WebGL + WASM')
         : (isCompactLandscape ? 'GPU/CPU' : 'GPU + WASM');
     } else {
-      el.metricBackend.textContent = pinned ? 'WASM (固定)' : (hasWasm || !gpuDefault ? 'WASM (CPU)' : '-');
+      el.metricBackend.textContent = pinned ? 'WASM (固定)' : (hasWasm || !gpuMode ? 'WASM (CPU)' : '-');
     }
     el.metricBackend.title = stageSummary;
     if (hasWebGl && !webGl.ready) {
@@ -819,11 +824,11 @@
     } else if (pinned && !hasGpu) {
       setStatus('wasm', webGl.pinned && pinnedNote !== WEBGL_PINNED_NOTE ? 'WASM 固定（終了記録を確認できません）' : PINNED_STATUS);
     } else if (!det) {
-      const mode = gpuDefault || (ENV.forceWasmParam ? 'WASM 指定' : 'WASM 既定');
-      setStatus(gpuDefault ? 'loading' : 'wasm', `待機中（${mode}・推論時にモデル読込）`);
+      const mode = gpuMode || (ENV.forceWasmParam ? 'WASM 指定' : 'WASM 既定');
+      setStatus(gpuMode ? 'loading' : 'wasm', `待機中（${mode}・推論時にモデル読込）`);
       if (!ENV.isMobile) {
         if (ENV.webGpuDisabledReason) notes.push(`${ENV.webGpuDisabledReason}。`);
-      } else if (gpuDefault) {
+      } else if (gpuMode) {
         notes.push(MOBILE_WEBGL_NOTE);
       } else if (!pinned) {
         notes.push(`${webGl.failureReason || ENV.webGlDisabledReason}。`);
@@ -848,6 +853,9 @@
       notes.push(allReady
         ? `検出・読み順推定の全段を ${hasWebGl ? 'WebGL（TensorFlow.js）で' : 'WebGPU で'}実行します。`
         : `初期化済みのモデルは ${gpuName} で実行します。`);
+    } else if (ENV.iosWasmDefault) {
+      setStatus('wasm', 'WASM（CPU・既定）');
+      notes.push(`${IOS_WASM_REASON}。`);
     } else {
       setStatus(
         'wasm',
@@ -863,7 +871,7 @@
       notes.push(`${webGl.failureReason}。次の推論からは WASM（CPU）で実行します。`);
     }
     if (ENV.isMobile) notes.push(mobileBackendNote());
-    const warning = pinned || detectionOnly || reasons.size || !gpuDefault;
+    const warning = pinned || detectionOnly || reasons.size || (!gpuMode && !ENV.iosWasmDefault);
     el.backendNote.className = warning ? 'backend-note is-warning' : 'backend-note';
     el.backendNote.textContent = notes.join(' ');
   }
@@ -1782,7 +1790,7 @@
       throw new Error(`${label}（${reason} / WASM: ${errorMessage(err)}）`);
     }
     state.backends[key] = 'wasm';
-    state.fallbackReasons[key] = reason;
+    state.fallbackReasons[key] = ENV.iosWasmDefault ? '' : reason;
     return session;
   }
 
@@ -1866,7 +1874,7 @@
         setStatus('loading', 'モデル読込中...');
         showOverlay(`${label} を読み込んでいます`, '実行環境とモデルデータを準備中...', basePct);
         if (ENV.isMobile) {
-          // モバイルは WebGPU を一切参照せず、WebGL（TF.js）→ WASM（ORT）の順で段ごとに用意します。
+          // モバイルは WebGPU を参照せず、許可された場合だけ WebGL を試します。
           const mobileSession = await createMobileSession(key, label, basePct, spanPct, signal);
           if (signal.aborted) {
             await releaseSession(mobileSession);
