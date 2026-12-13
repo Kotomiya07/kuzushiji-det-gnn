@@ -30,20 +30,10 @@
   const LONG_SIDE = 1536;
   const MAX_IMAGE_LONG_SIDE = 1536;
   const MAX_MOBILE_PIXELS = 1280 * 960;
-  const MIN_MOBILE_GPU_BUFFER_BYTES = 128 * 1024 * 1024;
   const MAX_GPU_BUFFER_BYTES = 512 * 1024 * 1024;
-  const WEBGPU_GUARD_KEY = 'kuzushiji_webgpu_guard_v1';
-  const WEBGPU_INFLIGHT_PREFIX = 'kuzushiji_webgpu_inflight_';
-  const WEBGPU_DONE_PREFIX = 'kuzushiji_webgpu_done_';
-  const LEGACY_GUARD_KEY = 'kuzushiji_ios_webgpu_guard';
-  const TAB_ID_KEY = 'kuzushiji_tab_id_v1';
   const GUARD_STALE_MS = 15_000;
   const PINNED_STATUS = 'WASM 固定（前回 GPU 停止・「閾値・表示・状態」で再試行可）';
-  const PINNED_NOTE = 'WASM 固定: 前回の WebGPU 操作中にタブが異常終了したと判断しました。「WebGPU を再試行」から解除できます。';
-  const STORAGE_BLOCKED_REASON = '端末ストレージへクラッシュ検知記録を保存できないため、WASM（CPU）で実行します';
-  const OTHER_TAB_REASON = '別タブで WebGPU を実行中のため、このタブでは一時的に WASM で実行します';
   const MOBILE_WEBGPU_DISABLED_REASON = 'モバイル環境では安定性のため WebGPU を使用しません（WebGL 2 または WASM で実行します）';
-  const ENABLE_MOBILE_WEBGPU = false;
 
   // モバイル専用: TensorFlow.js + WebGL 2（初回推論時にだけ読み込みます）
   const TFJS_VERSION = '4.22.0';
@@ -81,7 +71,8 @@
   const webGlPinNote = (reason) => reason === 'disarm_failed'
     ? 'WASM 固定: WebGL 操作の終了をストレージに記録できませんでした。「WebGL を再試行」から解除できます。'
     : WEBGL_PINNED_NOTE;
-  const WEBGL_STORAGE_BLOCKED_REASON = '端末ストレージへクラッシュ検知記録を保存・確認できないため、WebGL を使わず WASM（CPU）で実行します';
+  const WEBGL_STORAGE_BLOCKED_REASON = '端末ストレージへクラッシュ検知記録を保存・確認できないため、WebGL を使わず WASM（CPU）で実行します。端末の日時とストレージ設定を確認してから再読み込みしてください';
+  const WEBGL_UNSAVED_REASON = '保護記録を保存できませんでした。このページでのみ WebGL を停止し、WASM（CPU）で実行します';
   const WEBGL_OTHER_TAB_REASON = '別タブで WebGL を実行中のため、このタブでは一時的に WASM で実行します';
   const WEBGL_CONTEXT_LOST_REASON = 'WebGL コンテキストを喪失したため、以後は WASM（CPU）で実行します';
   const URL_FORCED_WASM_REASON = 'URL の指定により WASM（CPU）で実行します';
@@ -94,12 +85,7 @@
   const STAGE_LABELS = { det: '検出', charGnn: '文字 GNN', colTf: '列 TF' };
   /** @type {Stage[]} */
   const STAGES = ['det', 'charGnn', 'colTf'];
-  /** @type {GuardStorageName[]} */
-  const GUARD_STORAGE_ORDER = ['localStorage', 'sessionStorage'];
   const compactLandscapeQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(max-height: 540px)') : null;
-  let THIS_TAB_ID = '';
-  /** @type {{opId: string, storageName: GuardStorageName, stage: Stage | 'probe', prevOk: boolean, ts: number} | null} */
-  let activeGuardOp = null;
   let WEBGL_TAB_ID = '';
   /** @type {WebGlGuardOp | null} */
   let activeWebGlOp = null;
@@ -119,14 +105,12 @@
     /** @type {Promise<void> | null} */
     initPromise: null,
     ready: false,
-    suspended: false,
     failureReason: '',
     stageBlocked: { det: '', charGnn: '', colTf: '' },
     pinned: false,
     pinId: '',
     pinTs: 0,
     pinNote: '',
-    lifetime: new AbortController(),
     /** @type {ReturnType<typeof probeWebGl2> | null} */
     probe: null,
     /** @type {{version: number, maxTextureSize: number, renderFloat32: boolean, vendor: string, renderer: string} | null} */
@@ -147,76 +131,10 @@
     const params = new URLSearchParams(window.location.search);
     const forceWasmParam = params.get('webgpu') === '0' || params.get('wasm') === '1' ||
       (isMobile && params.get('webgl') === '0');
-    let webGpuStorageBlocked = false;
-    let webGpuPinnedWasm = false;
-    let webGpuPinnedId = '';
-    let webGpuPinnedTs = 0;
-    let webGpuDisabledReason = forceWasmParam
-      ? URL_FORCED_WASM_REASON
-      : (isMobile && !ENABLE_MOBILE_WEBGPU ? MOBILE_WEBGPU_DISABLED_REASON : '');
-    if (isMobile && ENABLE_MOBILE_WEBGPU) {
-      const localWritable = Boolean(testGuardStorageWritable('localStorage'));
-      const sessionWritable = Boolean(testGuardStorageWritable('sessionStorage'));
-      webGpuStorageBlocked = !localWritable && !sessionWritable;
-      let clonedParentWasInflight = false;
-      if (!forceWasmParam && !webGpuStorageBlocked) {
-        const tabInfo = initTabId();
-        THIS_TAB_ID = tabInfo.tabId;
-        if (tabInfo.clonedFromTabId) {
-          // window.open() clones the still-alive parent tab's sessionStorage into this new tab.
-          // Discard cloned sessionStorage inflight copies (never touching localStorage or pinned_wasm)
-          // so a parent's private copy cannot later falsely pin this child tab.
-          clonedParentWasInflight = discardClonedSessionInflight();
-        }
-      }
-      const effective = resolveEffectiveGuardRecord();
-      const record = effective?.record || null;
-      webGpuPinnedWasm = record?.status === 'pinned_wasm';
-      if (webGpuPinnedWasm) {
-        webGpuPinnedId = record.pinId || '';
-        webGpuPinnedTs = record.ts || 0;
-        if (!forceWasmParam && effective.source === 'sessionStorage' && localWritable) {
-          if (writeKeyToStorage('localStorage', WEBGPU_GUARD_KEY, record)) {
-            removeStorageKey('sessionStorage', WEBGPU_GUARD_KEY);
-          }
-        }
-      } else if (!forceWasmParam && !webGpuStorageBlocked) {
-        const legacyCrash = readLegacyGuard();
-        const activeInflights = collectActiveInflightEntries();
-        const crashedEntry = activeInflights.find((e) =>
-          !e.record.tabId || e.record.tabId === THIS_TAB_ID || Date.now() - (e.record.ts || 0) >= GUARD_STALE_MS
-        );
-        if (legacyCrash || crashedEntry) {
-          webGpuPinnedWasm = true;
-          const pinnedRecord = {
-            status: 'pinned_wasm',
-            pinId: makeUniqueId(),
-            stage: crashedEntry?.record?.stage || 'det',
-            ts: Date.now(),
-          };
-          webGpuPinnedId = pinnedRecord.pinId;
-          webGpuPinnedTs = pinnedRecord.ts;
-          const saved = writeKeyWithFallback(WEBGPU_GUARD_KEY, pinnedRecord);
-          if (saved.ok && legacyCrash) removeStorageKey('sessionStorage', LEGACY_GUARD_KEY);
-          if (saved.ok) {
-            for (const item of activeInflights) {
-              if (item === crashedEntry || !item.record.tabId || item.record.tabId === THIS_TAB_ID ||
-                Date.now() - (item.record.ts || 0) >= GUARD_STALE_MS) {
-                if (item.key !== WEBGPU_GUARD_KEY || item.source !== saved.storageName) {
-                  removeStorageKey(item.source, item.key);
-                }
-              }
-            }
-          }
-        } else if (activeInflights.length > 0 || clonedParentWasInflight) {
-          webGpuDisabledReason = OTHER_TAB_REASON;
-        }
-        if (localWritable && sessionWritable) pruneOrphanedDoneRecords();
-      }
-      if (webGpuPinnedWasm) webGpuDisabledReason = PINNED_NOTE;
-      else if (webGpuStorageBlocked && !forceWasmParam) webGpuDisabledReason = STORAGE_BLOCKED_REASON;
-    }
-    const allowWebGpu = !(isMobile && !ENABLE_MOBILE_WEBGPU) && !webGpuDisabledReason;
+    // モバイルに WebGPU の候補や旧 WebGPU 保護記録への経路を作らない。
+    const allowWebGpu = !isMobile && !forceWasmParam;
+    const webGpuDisabledReason = forceWasmParam ? URL_FORCED_WASM_REASON :
+      (isMobile ? MOBILE_WEBGPU_DISABLED_REASON : '');
     const webGlGuard = isMobile
       ? await initWebGlGuard(forceWasmParam)
       : { pinned: false, pinId: '', pinTs: 0, storageBlocked: false, reason: '' };
@@ -232,10 +150,11 @@
       maxMobilePixels: MAX_MOBILE_PIXELS,
       allowWebGpu,
       forceWasmParam,
-      webGpuPinnedWasm,
-      webGpuPinnedId,
-      webGpuPinnedTs,
-      webGpuStorageBlocked,
+      // 以前の診断を読むクライアントのため、無効な旧設定も値だけ残す。
+      webGpuPinnedWasm: false,
+      webGpuPinnedId: '',
+      webGpuPinnedTs: 0,
+      webGpuStorageBlocked: false,
       webGpuDisabledReason,
       allowWebGl: isMobile && !webGlGuard.reason,
       webGlPinnedWasm: webGlGuard.pinned,
@@ -290,11 +209,10 @@
     );
     if (crashed.length > 0) {
       const pin = persistWebGlPin(crashed[0].record.stage || 'det', 'crash');
-      if (pin.saved) {
-        for (const item of crashed) {
-          removeStorageKey('localStorage', item.key);
-          removeStorageKey('localStorage', `${WEBGL_DONE_PREFIX}${item.record.opId}`);
-        }
+      if (!pin.saved) return { ...blocked, reason: WEBGL_UNSAVED_REASON };
+      for (const item of crashed) {
+        removeStorageKey('localStorage', item.key);
+        removeStorageKey('localStorage', `${WEBGL_DONE_PREFIX}${item.record.opId}`);
       }
       return { ...base, pinned: true, pinId: pin.pinId, pinTs: pin.ts, reason: WEBGL_PINNED_NOTE };
     }
@@ -324,15 +242,16 @@
   function collectWebGlInflights() {
     const inflight = listStorageEntriesByPrefix('localStorage', WEBGL_INFLIGHT_PREFIX);
     const done = listStorageEntriesByPrefix('localStorage', WEBGL_DONE_PREFIX);
-    const doneIds = new Set(done.entries.map((e) => e.record.opId));
-    return {
-      ok: inflight.ok && done.ok,
-      entries: inflight.entries.filter((e) => e.record.status === 'inflight' && !doneIds.has(e.record.opId)),
-    };
+    const completed = new Map(done.entries.map(({ record }) => [record.opId, record.ts]));
+    const pending = inflight.entries.filter(({ record }) => !completed.has(record.opId));
+    const valid = inflight.entries.every(({ record }) => !completed.has(record.opId) || completed.get(record.opId) >= record.ts);
+    return { ok: inflight.ok && done.ok && valid, entries: pending };
   }
 
   function pruneWebGlDoneRecords() {
-    for (const item of listStorageEntriesByPrefix('localStorage', WEBGL_DONE_PREFIX).entries) {
+    const done = listStorageEntriesByPrefix('localStorage', WEBGL_DONE_PREFIX);
+    if (!done.ok) return;
+    for (const item of done.entries) {
       if (removeLocalVerified(`${WEBGL_INFLIGHT_PREFIX}${item.record.opId}`)) removeStorageKey('localStorage', item.key);
     }
   }
@@ -349,24 +268,58 @@
 
   function readWebGlPin() {
     const pins = listStorageEntriesByPrefix('localStorage', WEBGL_PIN_PREFIX);
-    const latest = pins.entries.filter(({ record }) => record.status === 'pinned_wasm')
-      .sort((a, b) => b.record.ts - a.record.ts)[0];
-    if (latest || !pins.ok) return { ok: pins.ok, record: latest?.record || null };
+    if (!pins.ok) return { ok: false, record: null };
+    const latest = pins.entries.sort((a, b) => b.record.ts - a.record.ts)[0];
+    if (latest) return { ok: true, record: latest.record };
+    // 固定キーだけが書けなかった場合は、完了証明に明記した停止理由を引き継ぐ。
+    const done = listStorageEntriesByPrefix('localStorage', WEBGL_DONE_PREFIX);
+    if (!done.ok) return { ok: false, record: null };
+    const stopped = done.entries.find(({ record }) => record.reason === 'disarm_failed');
+    if (stopped) {
+      const proof = stopped.record;
+      return { ok: true, proof, record: { ...proof, status: 'pinned_wasm', pinId: proof.opId } };
+    }
     const legacy = readKeyDetailed('localStorage', WEBGL_GUARD_KEY);
-    const record = parseGuardRaw(legacy.value);
-    if (record?.status !== 'pinned_wasm') return { ok: legacy.ok, record: null };
-    // 旧候補版の共通キーは削除せず、表示した世代だけを解除済みとして扱います。
+    if (!legacy.ok || legacy.value === null) return { ok: legacy.ok, record: null };
+    let record;
+    try {
+      record = JSON.parse(legacy.value);
+    } catch {
+      return { ok: false, record: null };
+    }
+    if (record?.status === 'ok' || record?.status === 'cleared') return { ok: true, record: null };
+    if (record?.status !== 'pinned_wasm' || !validTimestamp(record.ts)) return { ok: false, record: null };
+    // 共通キーそのものは書き換えず、表示した世代だけを解除する。
     const cleared = readKeyDetailed('localStorage', `${WEBGL_GUARD_KEY}_cleared`);
-    return { ok: cleared.ok, record: cleared.value === legacy.value ? null : record, legacy: true };
+    return { ok: cleared.ok, record: cleared.value === legacy.value ? null : record, legacy: legacy.value };
   }
 
   function retryWebGlFromPin() {
     const current = readWebGlPin();
     const record = current.record;
-    const matches = record && (record.pinId || webGl.pinId ? record.pinId === webGl.pinId : record.ts === webGl.pinTs);
-    if (!current.ok || !(matches && current.legacy
-      ? writeLocalVerified(`${WEBGL_GUARD_KEY}_cleared`, record)
-      : removeLocalVerified(`${WEBGL_PIN_PREFIX}${webGl.pinId}`))) {
+    const matches = record && (record.pinId || '') === webGl.pinId && record.ts === webGl.pinTs;
+    let cleared = false;
+    if (current.ok && matches) {
+      if (current.legacy) {
+        // 旧記録は空白も含めて照合する。他世代の固定には触れない。
+        const key = `${WEBGL_GUARD_KEY}_cleared`;
+        try {
+          localStorage.setItem(key, current.legacy);
+          cleared = localStorage.getItem(key) === current.legacy;
+        } catch {
+          cleared = false;
+        }
+      } else if (current.proof) {
+        const { opId, ts } = current.proof;
+        cleared = writeLocalVerified(`${WEBGL_DONE_PREFIX}${opId}`, { status: 'cleared', opId, ts });
+      } else cleared = removeLocalVerified(`${WEBGL_PIN_PREFIX}${webGl.pinId}`);
+    } else if (current.ok) {
+      // 別タブが後から固定した場合も、この画面で見た世代だけを解除して再評価する。
+      const observed = listStorageEntriesByPrefix('localStorage', WEBGL_PIN_PREFIX);
+      const own = observed.entries.find(({ record: pin }) => pin.pinId === webGl.pinId);
+      cleared = observed.ok && (!own || (own.record.ts === webGl.pinTs && removeLocalVerified(own.key)));
+    }
+    if (!cleared) {
       el.backendNote.textContent = '固定の解除をストレージで確認できませんでした。WASM 固定を維持します。';
       return;
     }
@@ -386,7 +339,6 @@
     const key = `${WEBGL_INFLIGHT_PREFIX}${op.opId}`;
     const before = readKeyDetailed('localStorage', key);
     if (before.ok && (before.value === null || removeLocalVerified(key))) return true;
-    writeKeyToStorage('localStorage', `${WEBGL_DONE_PREFIX}${op.opId}`, { status: 'cleared', opId: op.opId, ts: Date.now() });
     return false;
   }
 
@@ -394,8 +346,17 @@
   function finishWebGlOp(op) {
     activeWebGlOp = null;
     if (disarmWebGlOp(op)) return true;
-    const saved = persistWebGlPin(op.stage, 'disarm_failed');
-    Object.assign(webGl, { pinned: true, pinId: saved.pinId, pinTs: saved.ts, pinNote: webGlPinNote('disarm_failed') });
+    const pin = persistWebGlPin(op.stage, 'disarm_failed');
+    /** @type {GuardRecord} */
+    const proof = { status: 'cleared', opId: op.opId, ts: Date.now() };
+    if (!pin.saved) proof.reason = 'disarm_failed';
+    const proved = writeLocalVerified(`${WEBGL_DONE_PREFIX}${op.opId}`, proof);
+    if (!pin.saved && !proved) {
+      webGl.failureReason = WEBGL_UNSAVED_REASON;
+    } else {
+      Object.assign(webGl, { pinned: true, pinId: pin.saved ? pin.pinId : op.opId,
+        pinTs: pin.saved ? pin.ts : proof.ts, pinNote: webGlPinNote('disarm_failed') });
+    }
     return false;
   }
 
@@ -456,27 +417,14 @@
         clearInterval(heartbeat);
         if (activeWebGlOp === op && !finishWebGlOp(op)) {
           if (succeeded) onDisarmFailure?.(result);
-          throw refuse(WEBGL_STORAGE_BLOCKED_REASON);
+          throw refuse(webGl.failureReason || WEBGL_STORAGE_BLOCKED_REASON);
         }
       }
       return result;
     }
   }
 
-  /** @param {GuardStorageName} name */
-  function testGuardStorageWritable(name) {
-    try {
-      const storage = window[name];
-      const key = `${WEBGPU_GUARD_KEY}_test`;
-      storage.setItem(key, '1');
-      storage.removeItem(key);
-      return storage;
-    } catch {
-      return null;
-    }
-  }
-
-  function initTabId(storageKey = TAB_ID_KEY, stateKey = 'kuzushijiTabId') {
+  function initTabId(storageKey, stateKey) {
     const freshId = makeUniqueId();
     let existing = '';
     try {
@@ -514,50 +462,6 @@
     return { tabId: id, clonedFromTabId: isClonedOpenerTab ? existing : '' };
   }
 
-  function discardClonedSessionInflight() {
-    let found = false;
-    const main = readStorageGuardDetailed('sessionStorage');
-    if (main.ok && main.record?.status === 'inflight') {
-      found = true;
-      removeStorageKey('sessionStorage', WEBGPU_GUARD_KEY);
-    }
-    const perOp = listStorageEntriesByPrefix('sessionStorage', WEBGPU_INFLIGHT_PREFIX);
-    for (const item of perOp.entries) {
-      if (item.record?.status === 'inflight') {
-        found = true;
-        removeStorageKey('sessionStorage', item.key);
-      }
-    }
-    if (readLegacyGuard()) {
-      found = true;
-      removeStorageKey('sessionStorage', LEGACY_GUARD_KEY);
-    }
-    return found;
-  }
-
-  function readLegacyGuard() {
-    try {
-      return window.sessionStorage.getItem(LEGACY_GUARD_KEY) === 'inflight';
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * @param {string | null} raw
-   * @returns {GuardRecord | null}
-   */
-  function parseGuardRaw(raw) {
-    if (!raw) return null;
-    try {
-      const record = raw.startsWith('{') ? JSON.parse(raw) : { status: raw };
-      if (['inflight', 'ok', 'pinned_wasm', 'cleared'].includes(record?.status)) return record;
-    } catch {
-      return null;
-    }
-    return null;
-  }
-
   /**
    * Distinguishes key-not-found ({ ok: true, value: null }) from storage read exception ({ ok: false, value: null }).
    * @param {GuardStorageName} name
@@ -573,14 +477,21 @@
     }
   }
 
-  /**
-   * @param {GuardStorageName} name
-   * @returns {{ok: boolean, record: GuardRecord | null}}
-   */
-  function readStorageGuardDetailed(name) {
-    const res = readKeyDetailed(name, WEBGPU_GUARD_KEY);
-    if (!res.ok) return { ok: false, record: null };
-    return { ok: true, record: parseGuardRaw(res.value) };
+  function validTimestamp(ts) {
+    return Number.isSafeInteger(ts) && ts > 0 && ts <= Date.now();
+  }
+
+  // 壊れたキーを「記録なし」と扱ったり、他の操作の完了証明に使ったりしない。
+  function validWebGlRecord(prefix, id, record) {
+    if (!id || !validTimestamp(record?.ts)) return false;
+    if (prefix === WEBGL_DONE_PREFIX) {
+      return record.status === 'cleared' && record.opId === id &&
+        (record.reason === undefined || record.reason === 'disarm_failed');
+    }
+    if (![...STAGES, 'probe', 'backend'].includes(record.stage)) return false;
+    if (prefix === WEBGL_PIN_PREFIX) return record.status === 'pinned_wasm' && record.pinId === id;
+    return prefix === WEBGL_INFLIGHT_PREFIX && record.status === 'inflight' && record.opId === id &&
+      (record.tabId === undefined || typeof record.tabId === 'string');
   }
 
   /**
@@ -598,101 +509,14 @@
         if (!key || !key.startsWith(prefix)) continue;
         const res = readKeyDetailed(name, key);
         if (!res.ok) return { ok: false, entries };
-        if (!res.value) continue;
-        const record = parseGuardRaw(res.value);
-        if (record) entries.push({ key, source: name, record });
+        const record = JSON.parse(res.value);
+        if (!validWebGlRecord(prefix, key.slice(prefix.length), record)) return { ok: false, entries };
+        entries.push({ key, record });
       }
       return { ok: true, entries };
     } catch {
       return { ok: false, entries };
     }
-  }
-
-  function collectDisarmedOpIds() {
-    const ids = new Set();
-    for (const name of GUARD_STORAGE_ORDER) {
-      const main = readStorageGuardDetailed(name);
-      if (main.ok && (main.record?.status === 'cleared' || main.record?.status === 'ok') && main.record.opId) {
-        ids.add(main.record.opId);
-      }
-      const doneList = listStorageEntriesByPrefix(name, WEBGPU_DONE_PREFIX);
-      for (const item of doneList.entries) {
-        if ((item.record.status === 'cleared' || item.record.status === 'ok') && item.record.opId) {
-          ids.add(item.record.opId);
-        }
-      }
-    }
-    return ids;
-  }
-
-  function collectAllRawInflightEntries() {
-    const entries = [];
-    const seen = new Set();
-    for (const name of GUARD_STORAGE_ORDER) {
-      const perOp = listStorageEntriesByPrefix(name, WEBGPU_INFLIGHT_PREFIX);
-      for (const item of perOp.entries) {
-        if (item.record.status === 'inflight') {
-          const dedupeKey = `${name}:${item.record.opId || item.key}`;
-          seen.add(dedupeKey);
-          entries.push(item);
-        }
-      }
-      const main = readStorageGuardDetailed(name);
-      if (main.ok && main.record?.status === 'inflight') {
-        const dedupeKey = `${name}:${main.record.opId || WEBGPU_GUARD_KEY}`;
-        if (!seen.has(dedupeKey)) {
-          entries.push({ key: WEBGPU_GUARD_KEY, source: name, record: main.record });
-        }
-      }
-    }
-    return entries;
-  }
-
-  function collectActiveInflightEntries() {
-    const disarmed = collectDisarmedOpIds();
-    return collectAllRawInflightEntries().filter((item) => !item.record.opId || !disarmed.has(item.record.opId));
-  }
-
-  function pruneOrphanedDoneRecords() {
-    const rawInflights = collectAllRawInflightEntries();
-    const rawOpIds = new Set(rawInflights.map((e) => e.record.opId).filter(Boolean));
-    for (const name of GUARD_STORAGE_ORDER) {
-      const doneList = listStorageEntriesByPrefix(name, WEBGPU_DONE_PREFIX);
-      if (!doneList.ok) continue;
-      for (const item of doneList.entries) {
-        if (!item.record.opId || !rawOpIds.has(item.record.opId)) {
-          removeStorageKey(name, item.key);
-        }
-      }
-    }
-  }
-
-  /** @returns {{record: GuardRecord, source: GuardStorageName} | null} */
-  function resolveEffectiveGuardRecord() {
-    const localMain = readStorageGuardDetailed('localStorage').record;
-    const sessionMain = readStorageGuardDetailed('sessionStorage').record;
-    if (localMain?.status === 'pinned_wasm') return { record: localMain, source: 'localStorage' };
-    if (sessionMain?.status === 'pinned_wasm') return { record: sessionMain, source: 'sessionStorage' };
-
-    const activeInflights = collectActiveInflightEntries();
-    if (activeInflights.length > 0) {
-      const preferred = activeInflights.find((e) => e.source === 'localStorage') || activeInflights[0];
-      return { record: preferred.record, source: preferred.source };
-    }
-
-    if (localMain?.status === 'ok' && sessionMain?.status === 'ok') {
-      return (sessionMain.ts || 0) > (localMain.ts || 0)
-        ? { record: sessionMain, source: 'sessionStorage' }
-        : { record: localMain, source: 'localStorage' };
-    }
-    if (localMain?.status === 'ok') return { record: localMain, source: 'localStorage' };
-    if (sessionMain?.status === 'ok') return { record: sessionMain, source: 'sessionStorage' };
-    return null;
-  }
-
-  /** @returns {GuardRecord | null} */
-  function readWebGpuGuard() {
-    return resolveEffectiveGuardRecord()?.record ?? null;
   }
 
   /**
@@ -712,20 +536,6 @@
     }
   }
 
-  /**
-   * @param {string} key
-   * @param {GuardRecord} record
-   * @param {GuardStorageName[]} order
-   * @returns {{ok: boolean, storageName: GuardStorageName | null}}
-   */
-  function writeKeyWithFallback(key, record, order = GUARD_STORAGE_ORDER) {
-    for (const name of order) {
-      if (writeKeyToStorage(name, key, record)) return { ok: true, storageName: name };
-    }
-    return { ok: false, storageName: null };
-  }
-
-  /** @param {GuardStorageName} name */
   function removeStorageKey(name, key) {
     try {
       window[name].removeItem(key);
@@ -735,163 +545,10 @@
     }
   }
 
-  /** @param {GuardRecord | null} rec */
-  function matchesObservedPin(rec) {
-    if (rec?.status !== 'pinned_wasm') return false;
-    if (ENV.webGpuPinnedId || rec.pinId) return rec.pinId === ENV.webGpuPinnedId;
-    return (rec.ts || 0) === ENV.webGpuPinnedTs;
-  }
-
-  function retryWebGpuFromPin() {
-    // Only remove the exact pinned_wasm generation shown by this page.
-    // Never delete another tab's active inflight record or a newer pinned_wasm generation!
-    for (const name of GUARD_STORAGE_ORDER) {
-      const cur = readStorageGuardDetailed(name);
-      if (cur.ok && matchesObservedPin(cur.record)) {
-        removeStorageKey(name, WEBGPU_GUARD_KEY);
-      }
-    }
-    const url = new URL(window.location.href);
-    if (url.searchParams.get('webgpu') === '0') url.searchParams.delete('webgpu');
-    if (url.searchParams.get('wasm') === '1') url.searchParams.delete('wasm');
-    if (url.href !== window.location.href) window.location.replace(url.href);
-    else window.location.reload();
-  }
-
-  /**
-   * Disarms ONLY the specific in-flight operation owned by this document (`op.opId`).
-   * Preserves any other tab's concurrent inflight record and persists a per-op completion proof
-   * (`WEBGPU_DONE_PREFIX + opId`) whenever reading or removing the primary storage fails.
-   * @param {{opId: string, storageName: GuardStorageName, stage: Stage | 'probe', prevOk: boolean, ts: number} | null} op
-   */
-  function disarmActiveGuardOp(op) {
-    if (!op) return true;
-    const perOpKey = `${WEBGPU_INFLIGHT_PREFIX}${op.opId}`;
-    const doneKey = `${WEBGPU_DONE_PREFIX}${op.opId}`;
-    const doneRecord = { status: op.prevOk ? 'ok' : 'cleared', opId: op.opId, ts: Date.now() };
-    const otherName = op.storageName === 'localStorage' ? 'sessionStorage' : 'localStorage';
-    let clean = true;
-
-    const perOpReadBefore = readKeyDetailed(op.storageName, perOpKey);
-    if (!perOpReadBefore.ok) {
-      clean = false;
-    } else if (perOpReadBefore.value !== null) {
-      const removed = removeStorageKey(op.storageName, perOpKey);
-      const after = readKeyDetailed(op.storageName, perOpKey);
-      if (!removed || !after.ok || after.value !== null) clean = false;
-    }
-
-    const mirrorRead = readStorageGuardDetailed(op.storageName);
-    if (!mirrorRead.ok) {
-      // M-3: Cannot read WEBGPU_GUARD_KEY to confirm ownership; do NOT delete it blindly, treat as disarm failure!
-      clean = false;
-    } else if (mirrorRead.record?.status === 'inflight' && mirrorRead.record.opId === op.opId) {
-      const remainingOther = collectActiveInflightEntries().find((e) => e.record.opId !== op.opId);
-      if (remainingOther) {
-        if (!writeKeyToStorage(op.storageName, WEBGPU_GUARD_KEY, remainingOther.record)) clean = false;
-      } else if (op.prevOk) {
-        if (!writeKeyToStorage(op.storageName, WEBGPU_GUARD_KEY, doneRecord)) clean = false;
-      } else {
-        const removedMirror = removeStorageKey(op.storageName, WEBGPU_GUARD_KEY);
-        const afterMirror = readKeyDetailed(op.storageName, WEBGPU_GUARD_KEY);
-        if (!removedMirror || !afterMirror.ok || afterMirror.value !== null) {
-          clean = false;
-          // Best-effort overwrite so WEBGPU_GUARD_KEY no longer shows inflight if setItem still works
-          writeKeyToStorage(op.storageName, WEBGPU_GUARD_KEY, doneRecord);
-        }
-      }
-    }
-
-    if (!clean) {
-      // Persist an isolated per-op completion proof that future ops will NEVER overwrite (M-2 & M-3).
-      writeKeyWithFallback(doneKey, doneRecord, [op.storageName, otherName]);
-    }
-    return clean;
-  }
-
-  /**
-   * @template T
-   * @param {Stage | 'probe'} stage
-   * @param {() => Promise<T>} operation
-   * @param {((result: T) => void | Promise<void>) | null} onDisarmFailure
-   * @returns {Promise<T>}
-   */
-  async function withWebGpuGuard(stage, operation, onDisarmFailure = null) {
-    if (!ENV.isMobile) return operation();
-    const current = readWebGpuGuard();
-    if (current?.status === 'pinned_wasm' || current?.status === 'inflight') {
-      webGpuFailureReason = current.status === 'pinned_wasm' ? PINNED_NOTE : OTHER_TAB_REASON;
-      throw new Error(webGpuFailureReason);
-    }
-    const ts = Date.now();
-    const opId = makeUniqueId();
-    const prevOk = current?.status === 'ok';
-    const record = {
-      status: 'inflight',
-      stage,
-      tabId: THIS_TAB_ID,
-      opId,
-      ts,
-      prevOk,
-    };
-    const perOpKey = `${WEBGPU_INFLIGHT_PREFIX}${opId}`;
-    const writeRes = writeKeyWithFallback(perOpKey, record);
-    if (!writeRes.ok || !writeRes.storageName) {
-      webGpuFailureReason = STORAGE_BLOCKED_REASON;
-      throw new Error(webGpuFailureReason);
-    }
-    const op = { opId, storageName: writeRes.storageName, stage, prevOk, ts };
-    // Check for a concurrent tab that wrote its own inflight key in the race window (B-1).
-    const concurrent = collectActiveInflightEntries().filter((e) => e.record.opId !== opId);
-    const lostRace = concurrent.some((e) => {
-      const otherTs = e.record.ts || 0;
-      if (otherTs !== ts) return otherTs < ts;
-      return (e.record.opId || '') < opId;
-    });
-    if (lostRace) {
-      disarmActiveGuardOp(op);
-      webGpuFailureReason = OTHER_TAB_REASON;
-      throw new Error(webGpuFailureReason);
-    }
-    // Mirror into WEBGPU_GUARD_KEY only if it does not already hold pinned_wasm or another op's inflight.
-    const mirrorCur = readStorageGuardDetailed(writeRes.storageName);
-    if (mirrorCur.ok && mirrorCur.record?.status !== 'pinned_wasm' &&
-      !(mirrorCur.record?.status === 'inflight' && mirrorCur.record.opId && mirrorCur.record.opId !== opId)) {
-      writeKeyToStorage(writeRes.storageName, WEBGPU_GUARD_KEY, record);
-    }
-    activeGuardOp = op;
-    let succeeded = false;
-    let result;
-    let disarmed = true;
-    try {
-      result = await operation();
-      succeeded = true;
-    } finally {
-      if (activeGuardOp === op) activeGuardOp = null;
-      disarmed = disarmActiveGuardOp(op);
-      if (!disarmed && !webGpuFailureReason) {
-        webGpuFailureReason = STORAGE_BLOCKED_REASON;
-      }
-    }
-    if (succeeded && !disarmed) {
-      await onDisarmFailure?.(result);
-      throw new Error(STORAGE_BLOCKED_REASON);
-    }
-    return result;
-  }
-
-  function markWebGpuPageSucceeded() {
-    if (!ENV.isMobile || !ENV.allowWebGpu || webGpuFailureReason) return;
-    const current = readWebGpuGuard();
-    if (!current) writeKeyWithFallback(WEBGPU_GUARD_KEY, { status: 'ok', ts: Date.now() });
-  }
-
   const PAD_DIVISOR = 32;
   const DET_STRIDE = 4;
   const DET_MAX_OBJS = 1280;
   const DET_NMS_IOU = 0.45;
-  const DEFAULT_SCORE_THRESH = 0.50;
-  const MIN_SLIDER_THRESH = 0.10;
   const KNN_K = 12;
   const MIN_LINK_PROB = 0.25;
   const BEAM_WIDTH = 8;
@@ -965,7 +622,11 @@
     metricBackend: document.getElementById('metricBackend'),
     metricTensor: document.getElementById('metricTensor'),
     backendNote: document.getElementById('backendNote'),
-    webgpuRetryBtn: document.getElementById('webgpuRetryBtn'),
+    imageError: document.getElementById('imageError'),
+    waitingInput: document.getElementById('waitingInput'),
+    recovery: document.getElementById('recovery'),
+    cancelImage: document.getElementById('cancelImage'),
+    showPrevious: document.getElementById('showPreviousResult'),
     webglRetryBtn: document.getElementById('webglRetryBtn'),
     currentImageTitle: document.getElementById('currentImageTitle'),
     currentImageSource: document.getElementById('currentImageSource'),
@@ -981,6 +642,13 @@
   };
 
   const ctx = el.canvas.getContext('2d');
+  const DEFAULT_SCORE_THRESH = Number(el.threshSlider.defaultValue);
+  const MIN_SLIDER_THRESH = Number(el.threshSlider.min);
+  const MAX_SLIDER_THRESH = Number(el.threshSlider.max);
+  const ticks = document.querySelectorAll('.slider-ticks span');
+  ticks[0].textContent = MIN_SLIDER_THRESH.toFixed(2);
+  ticks[1].textContent = `${DEFAULT_SCORE_THRESH.toFixed(2)}（推奨）`;
+  ticks[2].textContent = MAX_SLIDER_THRESH.toFixed(2);
 
   // Application state
   const state = {
@@ -995,11 +663,19 @@
     isRunning: false,
     roRunning: false,
     hasError: false,
+    /** @type {number | null} */
     pendingRoThresh: null,
     appliedThresh: DEFAULT_SCORE_THRESH,
     retryDetectionOnInput: false,
-    selectedSampleId: SAMPLES[0].id,
+    desiredThresh: DEFAULT_SCORE_THRESH,
+    /** @type {string | null} */
+    selectedSampleId: null,
+    imageId: 0,
+    operationId: 0,
+    /** @type {{backends: Record<Stage, string | null>, fallbackReasons: Record<Stage, string>} | null} */
+    result: null,
     currentImage: null,
+    /** @type {ImageMeta | null} */
     currentMeta: null,
     // Cached per-image post-Stage1 result (P2 feat already disposed after extracting allRoiPooled)
     cachedPage: null, // { allCandidates, allRoiPooled, newW, newH, padW, padH, origW, origH, scale, detInferMs, preprocessMs, roiAllMs }
@@ -1019,7 +695,14 @@
     el.statusText.textContent = text;
   }
 
+  /** @type {number | null} */
+  let recoveryTimer = null;
+
   function showOverlay(title, detail, progressPct = null) {
+    el.showPrevious.hidden = true;
+    if (recoveryTimer === null) {
+      recoveryTimer = window.setTimeout(() => { el.recovery.hidden = false; }, 15000);
+    }
     el.overlayTitle.textContent = title;
     el.overlayDetail.textContent = detail;
     if (progressPct === null) {
@@ -1033,6 +716,9 @@
   }
 
   function hideOverlay() {
+    clearTimeout(recoveryTimer);
+    recoveryTimer = null;
+    el.recovery.hidden = true;
     el.overlay.setAttribute('aria-hidden', 'true');
     el.overlay.classList.add('is-hidden');
   }
@@ -1054,20 +740,27 @@
     el.metricInferMs.textContent = '-';
     el.metricInferMs.title = '';
     el.metricTensor.textContent = '-';
-    el.metricBackend.textContent = ENV.webGpuPinnedWasm || webGl.pinned ? 'WASM (固定)' : '-';
+    el.metricBackend.textContent = webGl.pinned ? 'WASM (固定)' : '-';
     el.metricBackend.title = '';
     el.timingBreakdown.textContent = '';
+    el.timingBreakdown.title = '';
+    state.result = null;
     window.__KUZUSHIJI_DEMO_STATE__ = null;
   }
 
   function reportError(title, error, overlayTitle = null) {
     const message = errorMessage(error);
     state.hasError = true;
-    if (!state.cachedPage) resetResultMetrics();
+    if (!state.result) resetResultMetrics();
     setStatus('error', title);
     el.backendNote.className = 'backend-note is-error';
-    el.backendNote.textContent = `${title}: ${message}`;
-    if (overlayTitle) showOverlay(overlayTitle, message);
+    const previous = state.result ? `前回の結果を表示しています。${state.readingOrderError}` : '';
+    el.backendNote.textContent = `${title}: ${message} ${previous}`;
+    if (overlayTitle) {
+      showOverlay(overlayTitle, `${message} ${previous}`);
+      el.showPrevious.hidden = !state.result;
+      el.recovery.hidden = false;
+    }
   }
 
   function mobileBackendNote() {
@@ -1079,33 +772,38 @@
   }
 
   function updateBackendReadout() {
-    const { det, charGnn, colTf } = state.backends;
+    const backends = state.result?.backends ?? state.backends;
+    const { det, charGnn, colTf } = backends;
     const detectionOnly = Boolean(det && !state.readingOrderAvailable);
-    const timing = state.cachedPage && state.lastRoTiming;
-    const stages = detectionOnly ? ['det'] : STAGES.filter((key) => !timing || key === 'det' ||
-      (key === 'charGnn' ? timing.charGnnMs : timing.colTfMs) !== null);
-    const providers = stages.map((key) => state.backends[key]);
+    const outcomes = state.result?.stages;
+    const stages = STAGES.filter((key) => !outcomes || outcomes[key] === 'completed' || outcomes[key] === 'reused');
+    const providers = stages.map((key) => backends[key]);
     const hasWebGpu = providers.includes('webgpu');
     const hasWebGl = providers.includes('webgl');
     const hasGpu = hasWebGpu || hasWebGl;
     const gpuName = hasWebGl ? 'WebGL' : 'WebGPU';
     const hasWasm = providers.includes('wasm');
     const allReady = stages.length === STAGES.length && providers.every(Boolean);
-    const pinned = ENV.webGpuPinnedWasm || webGl.pinned;
-    const pinnedNote = webGl.pinned ? webGl.pinNote : PINNED_NOTE;
+    const pinned = webGl.pinned;
+    const pinnedNote = webGl.pinNote;
     const gpuDefault = ENV.allowWebGpu ? 'WebGPU 既定' : (canStillUseWebGl() ? 'WebGL 既定' : '');
     const isCompactLandscape = Boolean(compactLandscapeQuery?.matches);
-    const stageSummary = STAGES.map((k) => `${STAGE_LABELS[k]}: ${stages.includes(k) ? state.backends[k] || '未読込' : '未実行'}`).join(' / ');
+    const stageSummary = STAGES.map((key) => {
+      const outcome = outcomes?.[key];
+      const label = `${STAGE_LABELS[key]}: `;
+      if (outcome === 'skipped') return label + '未実行';
+      if (outcome === 'failed') return label + (backends[key] ? `${backends[key]}（失敗）` : '失敗');
+      return label + (backends[key] || '未読込') + (outcome === 'reused' ? '（再利用）' : '');
+    }).join(' / ');
     const reasons = new Map();
-    for (const key of STAGES) {
-      const reason = state.fallbackReasons[key];
+    for (const key of stages) {
+      const reason = (state.result?.fallbackReasons ?? state.fallbackReasons)[key];
       if (!reason || (pinned && reason === pinnedNote)) continue;
       if (!reasons.has(reason)) reasons.set(reason, []);
       reasons.get(reason).push(STAGE_LABELS[key]);
     }
     const notes = [];
     if (pinned) notes.push(pinnedNote);
-    el.webgpuRetryBtn.hidden = !ENV.webGpuPinnedWasm;
     el.webglRetryBtn.hidden = !webGl.pinned;
     if (hasGpu) {
       el.metricBackend.textContent = !hasWasm ? gpuName : hasWebGl
@@ -1115,7 +813,10 @@
       el.metricBackend.textContent = pinned ? 'WASM (固定)' : (hasWasm || !gpuDefault ? 'WASM (CPU)' : '-');
     }
     el.metricBackend.title = stageSummary;
-    if (pinned && !hasGpu) {
+    if (hasWebGl && !webGl.ready) {
+      setStatus('loading', `WebGL 解放済み${detectionOnly ? '（検出のみ）' : ''}`);
+      notes.push(`前回の実行先は ${stageSummary}。`);
+    } else if (pinned && !hasGpu) {
       setStatus('wasm', webGl.pinned && pinnedNote !== WEBGL_PINNED_NOTE ? 'WASM 固定（終了記録を確認できません）' : PINNED_STATUS);
     } else if (!det) {
       const mode = gpuDefault || (ENV.forceWasmParam ? 'WASM 指定' : 'WASM 既定');
@@ -1129,7 +830,7 @@
       }
     } else if (detectionOnly) {
       setStatus(det, `${hasGpu ? gpuName : 'WASM'}（検出のみ）`);
-    } else if (timing && stages.length < STAGES.length) {
+    } else if (outcomes && stages.length < STAGES.length) {
       const label = hasGpu ? (hasWasm ? `${gpuName} + WASM` : gpuName) : 'WASM';
       setStatus(det, `${label} 稼働中（${stages.map((k) => STAGE_LABELS[k]).join('・')}のみ）`);
       notes.push(`${stageSummary}。`);
@@ -1170,55 +871,106 @@
   /**
    * Stream-fetch a binary model with weighted overall progress reporting.
    */
-  async function fetchModelWithProgress(url, label, basePct, spanPct, signal) {
-    checkAbort(signal);
-    const resp = await fetch(url, { signal });
-    checkAbort(signal);
-    if (!resp.ok) {
-      throw new Error(`${label} の取得に失敗しました (HTTP ${resp.status})`);
-    }
-    const contentLength = Number(resp.headers.get('content-length') || 0);
-    if (!resp.body || !Number.isSafeInteger(contentLength) || contentLength <= 0) {
-      showOverlay(`${label} を読み込んでいます`, 'モデルデータを展開中...', basePct + spanPct * 0.5);
-      return new Uint8Array(await resp.arrayBuffer());
-    }
-
-    let merged = new Uint8Array(contentLength);
-    const reader = resp.body.getReader();
-    let received = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        checkAbort(signal);
-        if (done) break;
-        const end = received + value.byteLength;
-        if (end > merged.byteLength) {
-          const grown = new Uint8Array(Math.max(end, merged.byteLength * 2));
-          grown.set(merged);
-          merged = grown;
-        }
-        merged.set(value, received);
-        received = end;
-        const pct = basePct + Math.min(1, received / contentLength) * spanPct;
-        const mbDone = (received / 1e6).toFixed(1);
-        const mbTotal = (contentLength / 1e6).toFixed(1);
-        showOverlay(`${label} をダウンロードしています`, `${mbDone} MB / ${mbTotal} MB (${Math.round(pct)}%)`, pct);
+  function fetchModelWithProgress(url, label, basePct, spanPct, signal) {
+    return download(url, label, signal, async (resp, touch) => {
+      const length = Number(resp.headers.get('content-length'));
+      if (!resp.body || !Number.isSafeInteger(length) || length < 1) {
+        showOverlay(`${label} を読み込んでいます`, 'モデルデータを展開中...', basePct + spanPct * 0.5);
+        return new Uint8Array(await resp.arrayBuffer());
       }
-      return merged.subarray(0, received);
+      let merged = new Uint8Array(length);
+      const reader = resp.body.getReader();
+      let received = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          touch();
+          if (done) break;
+          const end = received + value.byteLength;
+          if (end > merged.byteLength) {
+            const grown = new Uint8Array(Math.max(end, merged.byteLength * 2));
+            grown.set(merged);
+            merged = grown;
+          }
+          merged.set(value, received);
+          received = end;
+          const pct = basePct + Math.min(1, received / length) * spanPct;
+          showOverlay(`${label} をダウンロードしています`,
+            `${(received / 1e6).toFixed(1)} MB / ${(length / 1e6).toFixed(1)} MB (${Math.round(pct)}%)`, pct);
+        }
+        return merged.subarray(0, received);
+      } finally {
+        reader.releaseLock();
+      }
+    });
+  }
+
+  /** 通信だけに期限を付ける。計算や GPU のロックは完了前に解放しない。
+   * @template T
+   * @param {string} url
+   * @param {string} label
+   * @param {AbortSignal} parent
+   * @param {(response: Response, touch: () => void) => Promise<T>} read
+   * @returns {Promise<T>}
+   */
+  async function download(url, label, parent, read) {
+    checkAbort(parent);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timeout = new Error(`${label} の取得がタイムアウトしました。再試行してください。`);
+    const cancel = () => controller.abort(abortReason(parent));
+    parent.addEventListener('abort', cancel, { once: true });
+    let timer;
+    const touch = () => {
+      checkAbort(signal);
+      clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(timeout), 90_000);
+    };
+    const transfer = async () => {
+      touch();
+      const response = await fetch(url, { signal });
+      touch();
+      if (!response.ok) throw new Error(`${label} の取得に失敗しました (HTTP ${response.status})`);
+      return read(response, touch);
+    };
+    try {
+      const cancelled = new Promise((_, reject) => signal.addEventListener('abort',
+        () => reject(parent.aborted ? abortReason(parent) : timeout), { once: true }));
+      return await Promise.race([transfer(), cancelled]);
+    } catch (err) {
+      controller.abort();
+      throw err;
     } finally {
-      reader.releaseLock();
+      clearTimeout(timer);
+      parent.removeEventListener('abort', cancel);
+    }
+  }
+
+  /** 最初に失敗したファイルの理由を保ち、同じ組の残りの通信だけを中止する。 */
+  async function downloadGroup(parent, jobs) {
+    const group = new AbortController();
+    const scope = createScopedSignal(group.signal, parent);
+    try {
+      return await Promise.all(jobs.map((job) => job(scope.signal)));
+    } catch (error) {
+      group.abort();
+      throw error;
+    } finally {
+      scope.cleanup();
     }
   }
 
   let ortPromise = null;
   let ortMjsBlobUrl = null;
-  let ortScriptInjectedByApp = false;
-  let ortWebGpuAssetsReady = false;
+  let ortRuntime = null;
+  let ortScriptTimedOut = false;
+  const externalOrt = window.ort;
   let webGpuProbePromise = null;
   let webGpuDevice = null;
   let webGpuFailureReason = '';
   let pageDisposed = false;
-  const pageAbortController = new AbortController();
+  // 履歴から戻ったら新しい信号を発行する。遅延した旧処理には中止済みの信号が残る。
+  let pageLifetime = new AbortController();
 
   function createScopedSignal(signal, pageSignal) {
     if (!signal || signal === pageSignal) return { signal: pageSignal, cleanup() {} };
@@ -1289,86 +1041,82 @@
   }
 
   function releasePreloadedWasmBinary() {
+    if (ortRuntime?.env.wasm.wasmBinary) ortRuntime.env.wasm.wasmBinary = undefined;
+  }
+
+  async function loadOrtScript(bundle) {
+    if (ortScriptTimedOut) throw new Error('実行環境を再読み込みし、画像を選び直してください。');
+    const script = document.createElement('script');
+    script.src = `${ORT_WASM_CDN}${bundle}`;
+    let timer;
+    const previous = window.ort;
     try {
-      if (window.ort?.env?.wasm?.wasmBinary) {
-        window.ort.env.wasm.wasmBinary = undefined;
-      }
-    } catch {
-      // Ignore read-only mock env objects
+      await new Promise((resolve, reject) => {
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error('ONNX Runtime Web の読み込みに失敗しました。ネットワーク接続を確認してください。'));
+        timer = setTimeout(() => {
+          // タグ削除後も古いスクリプトが実行され得る。別のバンドルと混ぜない。
+          ortScriptTimedOut = true;
+          reject(new Error('ONNX Runtime Web がタイムアウトしました。ページを再読み込みし、画像を選び直してください。'));
+        }, 30_000);
+        document.head.appendChild(script);
+      });
+      if (!window.ort || window.ort === previous) throw new Error('ONNX Runtime Web が初期化されませんでした。');
+      return window.ort;
+    } finally {
+      clearTimeout(timer);
+      script.onload = script.onerror = null;
+      script.remove();
     }
   }
 
-  function ensureOrtLoaded(bundle) {
-    if (!ortPromise) {
-      ortPromise = (async () => {
-        const hadExternalOrt = !ortScriptInjectedByApp && typeof window.ort !== 'undefined';
-        if (typeof window.ort === 'undefined') {
-          const script = document.createElement('script');
-          script.src = `${ORT_WASM_CDN}${bundle}`;
-          script.async = true;
-          let timer;
-          try {
-            await new Promise((resolve, reject) => {
-              script.onload = () => resolve();
-              script.onerror = () => reject(new Error('ONNX Runtime Web の読み込みに失敗しました。ネットワーク接続を確認してください。'));
-              timer = setTimeout(() => reject(new Error('ONNX Runtime Web の読み込みがタイムアウトしました。')), 30_000);
-              document.head.appendChild(script);
-            });
-            if (typeof window.ort === 'undefined') throw new Error('ONNX Runtime Web が初期化されませんでした。');
-            ortScriptInjectedByApp = true;
-          } catch (err) {
-            script.remove();
-            throw err;
-          } finally {
-            clearTimeout(timer);
-            script.onload = null;
-            script.onerror = null;
-          }
-        }
-
-        const runtime = window.ort;
-        runtime.env.wasm.numThreads = ENV.wasmNumThreads;
-        runtime.env.wasm.simd = true;
-        runtime.env.wasm.proxy = false;
-        if (!hadExternalOrt && bundle === 'ort.webgpu.min.js') {
-          if (!ortWebGpuAssetsReady) {
-            // Pre-fetch ORT's internal .mjs/.wasm BEFORE any GPU inflight guard is armed,
-            // tracking asset readiness separately from script load so retries after HTTP errors
-            // still fetch outside the GPU guard (M-1).
-            const mjsUrl = `${ORT_WASM_CDN}ort-wasm-simd-threaded.asyncify.mjs`;
-            const wasmUrl = `${ORT_WASM_CDN}ort-wasm-simd-threaded.asyncify.wasm`;
-            const [mjsResp, wasmResp] = await Promise.all([
-              fetch(mjsUrl, { signal: pageAbortController.signal }),
-              fetch(wasmUrl, { signal: pageAbortController.signal }),
-            ]);
-            if (!mjsResp.ok) throw new Error(`ONNX Runtime モジュールの取得に失敗しました (HTTP ${mjsResp.status})`);
-            if (!wasmResp.ok) throw new Error(`ONNX Runtime WASM 本体の取得に失敗しました (HTTP ${wasmResp.status})`);
-            const [mjsText, wasmBuf] = await Promise.all([mjsResp.text(), wasmResp.arrayBuffer()]);
-            assertPageActive();
-            revokeOrtMjsBlobUrl();
-            ortMjsBlobUrl = URL.createObjectURL(new Blob([mjsText], { type: 'text/javascript' }));
-            runtime.env.wasm.wasmPaths = { mjs: ortMjsBlobUrl };
-            runtime.env.wasm.wasmBinary = wasmBuf;
-            ortWebGpuAssetsReady = true;
-          }
-        } else {
-          runtime.env.wasm.wasmPaths = ORT_WASM_CDN;
-        }
-        state.loadedOrtBundle = bundle;
-        return runtime;
-      })().catch((err) => {
-        if (!ortWebGpuAssetsReady) revokeOrtMjsBlobUrl();
-        ortPromise = null;
-        throw err;
-      });
+  async function prepareOrt(bundle, signal) {
+    const runtime = externalOrt || await loadOrtScript(bundle);
+    checkAbort(signal);
+    const config = runtime.env.wasm;
+    Object.assign(config, { numThreads: ENV.wasmNumThreads, simd: true, proxy: false });
+    if (externalOrt) config.wasmPaths = ORT_WASM_CDN;
+    else {
+      // ORT は初期化失敗も記憶する。通信を先に完了し、失敗時はモデルを要求しない。
+      const variant = bundle === 'ort.webgpu.min.js' ? '.asyncify' : '';
+      const base = `${ORT_WASM_CDN}ort-wasm-simd-threaded${variant}`;
+      const [moduleText, binary] = await downloadGroup(signal, [
+        (s) => download(`${base}.mjs`, 'ONNX Runtime モジュール', s, (r) => r.text()),
+        (s) => download(`${base}.wasm`, 'ONNX Runtime WASM 本体', s, (r) => r.arrayBuffer()),
+      ]);
+      checkAbort(signal);
+      revokeOrtMjsBlobUrl();
+      ortMjsBlobUrl = URL.createObjectURL(new Blob([moduleText], { type: 'text/javascript' }));
+      config.wasmPaths = { mjs: ortMjsBlobUrl };
+      config.wasmBinary = binary;
     }
+    state.loadedOrtBundle = bundle;
+    ortRuntime = runtime;
+    return runtime;
+  }
+
+  function ensureOrtLoaded(bundle, signal) {
+    checkAbort(signal);
+    ortPromise ??= prepareOrt(bundle, signal).catch((err) => {
+      ortPromise = null;
+      throw err;
+    });
     return ortPromise;
   }
 
-  function probeWebGpuOnce() {
+  // 最初のセッションが作れなかった実行系だけを捨てる。稼働中の他段は維持する。
+  function resetUnusedOrt() {
+    if (externalOrt || STAGES.some((key) => state.sessions[key] && !state.sessions[key].isWebGl)) return false;
+    releasePreloadedWasmBinary();
+    revokeOrtMjsBlobUrl();
+    ortRuntime = ortPromise = state.loadedOrtBundle = null;
+    return true;
+  }
+
+  function probeWebGpuOnce(signal) {
     if (!webGpuProbePromise) {
       webGpuProbePromise = (async () => {
-        if (!ENV.allowWebGpu || (ENV.isMobile && !ENABLE_MOBILE_WEBGPU)) {
+        if (!ENV.allowWebGpu) {
           return { available: false, reason: ENV.webGpuDisabledReason };
         }
         try {
@@ -1376,15 +1124,13 @@
           const gpu = navigator.gpu;
           if (!gpu) return { available: false, reason: 'このブラウザまたは実行環境は WebGPU に対応していません' };
           const adapter = await gpu.requestAdapter();
+          checkAbort(signal);
           assertPageActive();
           if (!adapter) return { available: false, reason: 'GPU アダプタを取得できませんでした' };
 
           const limits = adapter.limits;
           const desiredBinding = Math.min(limits?.maxStorageBufferBindingSize || 0, MAX_GPU_BUFFER_BYTES);
           const desiredBuffer = Math.min(limits?.maxBufferSize || 0, MAX_GPU_BUFFER_BYTES);
-          if (ENV.isMobile && Math.min(desiredBinding, desiredBuffer) < MIN_MOBILE_GPU_BUFFER_BYTES) {
-            return { available: false, reason: 'GPU バッファの上限が 128 MiB 未満のため、WASM で実行します' };
-          }
           const requiredLimits = {
             maxStorageBufferBindingSize: desiredBinding || undefined,
             maxBufferSize: desiredBuffer || undefined,
@@ -1394,31 +1140,17 @@
           const requiredFeatures = adapter.features?.has('shader-f16') ? ['shader-f16'] : [];
           let device;
           try {
-            device = await withWebGpuGuard(
-              'probe',
-              () => adapter.requestDevice({ requiredFeatures, requiredLimits }),
-              (dev) => dev?.destroy?.()
-            );
+            device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
           } catch (reqErr) {
+            checkAbort(signal);
             assertPageActive();
-            if (ENV.isMobile) {
-              return {
-                available: false,
-                reason: webGpuFailureReason || `WebGPU デバイスを要求した設定で取得できなかったため、WASM で実行します (${errorMessage(reqErr)})`,
-              };
-            }
             console.warn('[kuzushiji-demo] WebGPU requiredLimits request failed; retrying default device:', reqErr);
             device = await adapter.requestDevice();
           }
-          if (pageDisposed) {
+          if (pageDisposed || signal.aborted) {
             device.destroy();
+            checkAbort(signal);
             assertPageActive();
-          }
-          const actualBinding = device.limits?.maxStorageBufferBindingSize || 0;
-          const actualBuffer = device.limits?.maxBufferSize || 0;
-          if (ENV.isMobile && Math.min(actualBinding, actualBuffer) < MIN_MOBILE_GPU_BUFFER_BYTES) {
-            device.destroy();
-            return { available: false, reason: 'GPU デバイスのバッファ上限が 128 MiB 未満のため、WASM で実行します' };
           }
           webGpuDevice = device;
           const markFailed = (reason) => {
@@ -1434,6 +1166,10 @@
 
           return { available: true, reason: '' };
         } catch (err) {
+          if (signal.aborted) {
+            webGpuProbePromise = null;
+            throw abortReason(signal);
+          }
           const reason = errorMessage(err);
           webGpuFailureReason ||= reason;
           maybeDestroyUnusedWebGpuDevice();
@@ -1691,13 +1427,14 @@
   /** WebGL バックエンドを単一 Promise で初期化します。失敗済みの初期化は繰り返しません。 */
   function ensureWebGlBackend(signal) {
     if (webGl.failureReason) return Promise.reject(new Error(webGl.failureReason));
-    if (webGl.suspended) return Promise.reject(webGlAbortError());
+    checkAbort(signal);
     if (!webGl.initPromise) {
       const generation = webGl.generation;
       webGl.initPromise = initWebGlBackend(generation, signal).catch((err) => {
         // ページ離脱で資源を解放した後に起きたエラーは中止として扱い、WebGL を無効化しません。
         assertWebGlCurrent(generation);
-        if (err?.name !== 'AbortError') failWebGl(errorMessage(err));
+        checkAbort(signal);
+        failWebGl(errorMessage(err));
         throw err;
       });
     }
@@ -1738,14 +1475,7 @@
    */
   async function fetchWebGlModelFiles(key, label, basePct, spanPct, signal) {
     const dir = TFJS_MODEL_DIRS[key];
-    const fetchOk = async (name) => {
-      checkAbort(signal);
-      const resp = await fetch(`${dir}${name}`, { signal });
-      checkAbort(signal);
-      if (!resp.ok) throw new Error(`${label} の TF.js モデル取得に失敗しました (${name}: HTTP ${resp.status})`);
-      return resp;
-    };
-    const manifest = await (await fetchOk('model.json')).json();
+    const manifest = await download(`${dir}model.json`, `${label} の TF.js model.json`, signal, (r) => r.json());
     checkAbort(signal);
     if (manifest?.format !== 'graph-model' || !manifest.modelTopology || !Array.isArray(manifest.weightsManifest)) {
       throw new Error(`${label} の TF.js model.json が不正です`);
@@ -1757,18 +1487,13 @@
     let next = 0;
     let done = 0;
     let bytes = 0;
-    let failed = false;
-    const worker = async () => {
-      while (next < paths.length && !failed) {
+    const worker = async (groupSignal) => {
+      while (next < paths.length) {
+        checkAbort(groupSignal);
         const index = next++;
-        try {
-          buffers[index] = await (await fetchOk(paths[index])).arrayBuffer();
-        } catch (err) {
-          failed = true;
-          throw err;
-        }
-        checkAbort(signal);
-        if (failed) return;
+        const file = paths[index];
+        buffers[index] = await download(`${dir}${file}`, `${label} の TF.js モデル (${file})`, groupSignal, (r) => r.arrayBuffer());
+        checkAbort(groupSignal);
         bytes += buffers[index].byteLength;
         done++;
         showOverlay(
@@ -1778,7 +1503,7 @@
         );
       }
     };
-    await Promise.all(Array.from({ length: Math.min(4, paths.length) }, worker));
+    await downloadGroup(signal, Array(Math.min(4, paths.length)).fill(worker));
     return { manifest, names, buffers };
   }
 
@@ -1845,7 +1570,7 @@
    * @param {Stage} key
    * @param {Record<string, CpuInput>} feeds
    */
-  function expectedWebGlOutputs(key, feeds) {
+  function expectedOutputs(key, feeds) {
     if (key === 'det') {
       const [, , padH, padW] = feeds.images.dims;
       const fh = padH / DET_STRIDE;
@@ -1878,6 +1603,32 @@
     return acc === 0;
   }
 
+  function validateOutputData(data, shape, label) {
+    if (!(data instanceof Float32Array) || data.length !== shape.reduce((a, b) => a * b, 1)) {
+      throw new Error(`${label} を読み戻せませんでした`);
+    }
+    if (!isAllFinite(data)) throw new Error(`${label} に非有限値が含まれています`);
+  }
+
+  // ORT の実データを一度だけ読み戻す。特徴マップは複製せず元のテンソルと共に渡す。
+  async function validateOrtOutputs(key, feeds, outputs, signal) {
+    const expected = expectedOutputs(key, feeds);
+    for (const [name, { shape }] of Object.entries(expected)) {
+      const tensor = outputs[name];
+      const label = `${STAGE_LABELS[key]}の ${state.backends[key]} 出力 ${name}`;
+      if (tensor?.type !== 'float32' || !Array.isArray(tensor.dims) || tensor.dims.length !== shape.length ||
+          tensor.dims.some((d, axis) => d !== shape[axis])) {
+        throw new Error(`${label} の型または形状が不正です（期待 [${shape}]）`);
+      }
+      // ORT は読み戻し中に location を cpu に変える。元の GPU 資源は RoI 処理前に解放する。
+      const location = tensor.location;
+      const data = await tensor.getData();
+      checkAbort(signal);
+      validateOutputData(data, shape, label);
+      outputs[name] = { dims: shape, location, getData: () => data, dispose: () => disposeTensor(tensor) };
+    }
+  }
+
   /**
    * TF.js WebGL で 1 段を実行し、全出力を CPU へ読み戻して ORT と同じ契約
    * （dims / getData() / dispose()）の出力として返します。読み戻した配列は複製せず所有権ごと渡します。
@@ -1891,7 +1642,7 @@
     const tf = window.tf;
     assertWebGlCurrent(generation);
     if (tf.getBackend() !== 'webgl') throw new Error('TensorFlow.js が WebGL 以外のバックエンドへ切り替わりました');
-    const expected = expectedWebGlOutputs(key, feeds);
+    const expected = expectedOutputs(key, feeds);
     const outputNames = WEBGL_IO[key].outputs;
     const outputs = {};
     let inputs = null;
@@ -1943,10 +1694,7 @@
         tensor.dispose();
         results[i] = null;
         assertWebGlCurrent(generation);
-        if (!(data instanceof Float32Array) || data.length !== shape.reduce((a, b) => a * b, 1)) {
-          throw new Error(`${STAGE_LABELS[key]}の WebGL 出力 ${name} を読み戻せませんでした`);
-        }
-        if (!isAllFinite(data)) throw new Error(`${STAGE_LABELS[key]}の WebGL 出力 ${name} に非有限値が含まれています`);
+        validateOutputData(data, shape, `${STAGE_LABELS[key]}の WebGL 出力 ${name}`);
         outputs[name] = {
           dims: shape,
           location: 'cpu',
@@ -1974,7 +1722,7 @@
    * @param {unknown} err
    */
   function escalateWebGlFailure(err) {
-    if (webGl.failureReason || err?.name === 'AbortError') return;
+    if (webGl.failureReason) return;
     const gl = webGl.gl;
     const message = errorMessage(err);
     if (gl?.isContextLost()) failWebGl(WEBGL_CONTEXT_LOST_REASON);
@@ -1987,7 +1735,7 @@
 
   async function createOrtWasmSessionFor(key, label, basePct, spanPct, signal, overlayDetail) {
     checkAbort(signal);
-    await ensureOrtLoaded('ort.wasm.min.js');
+    await ensureOrtLoaded('ort.wasm.min.js', signal);
     checkAbort(signal);
     const bytes = await fetchModelWithProgress(MODEL_URLS[key], label, basePct, spanPct, signal);
     checkAbort(signal);
@@ -2019,7 +1767,6 @@
         return session;
       } catch (err) {
         checkAbort(signal);
-        if (err?.name === 'AbortError') throw err;
         escalateWebGlFailure(err);
         reason = webGl.pinned ? webGl.pinNote : (webGl.failureReason || errorMessage(err));
         // 同じ原因でこの段の WebGL を再び試さないよう記録します。
@@ -2031,7 +1778,6 @@
     try {
       session = await createOrtWasmSessionFor(key, label, basePct, spanPct, signal, 'モデルを準備中...');
     } catch (err) {
-      if (err?.name === 'AbortError') throw err;
       checkAbort(signal);
       throw new Error(`${label}（${reason} / WASM: ${errorMessage(err)}）`);
     }
@@ -2040,23 +1786,28 @@
     return session;
   }
 
-  function createWasmSession(bytes) {
+  async function createWasmSession(bytes) {
     assertPageActive();
     const options = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
     if (ENV.isMobile) {
       Object.assign(options, { enableCpuMemArena: false, enableMemPattern: false, executionMode: 'sequential' });
     }
-    return window.ort.InferenceSession.create(bytes, options);
+    try {
+      return await ortRuntime.InferenceSession.create(bytes, options);
+    } catch (err) {
+      resetUnusedOrt();
+      throw err;
+    }
   }
 
-  async function createSessionWithFallback(bytes, key, label, webGpuProbe) {
+  async function createSessionWithFallback(bytes, key, label, webGpuProbe, signal) {
     assertPageActive();
     let reason = webGpuProbe.reason || webGpuFailureReason;
     if (webGpuProbe.available && webGpuDevice && !webGpuFailureReason) {
       try {
         showOverlay(`${label} を WebGPU で初期化しています`, 'シェーダと重みを準備中...', 96);
         try {
-          const env = window.ort.env?.webgpu;
+          const env = ortRuntime.env?.webgpu;
           if (env) {
             env.device = webGpuDevice;
             env.validateInputContent = false;
@@ -2064,22 +1815,13 @@
         } catch (err) {
           console.warn('[kuzushiji-demo] WebGPU の環境設定を変更できませんでした:', err);
         }
-        const provider = { name: 'webgpu', device: webGpuDevice };
-        if (ENV.isMobile) {
-          // ORT 1.31.1 の disabled は、送信前の GPU バッファも解放してしまいます。
-          provider.storageBufferCacheMode = 'lazyRelease';
-          if (key === 'det') provider.preferredLayout = 'NHWC';
-        }
-        const session = await withWebGpuGuard(
-          key,
-          () => window.ort.InferenceSession.create(bytes, {
-            executionProviders: [provider],
-            graphOptimizationLevel: 'all',
-          }),
-          (sess) => releaseSession(sess)
-        );
-        if (webGpuFailureReason || pageDisposed) {
+        const session = await ortRuntime.InferenceSession.create(bytes, {
+          executionProviders: [{ name: 'webgpu', device: webGpuDevice }],
+          graphOptimizationLevel: 'all',
+        });
+        if (webGpuFailureReason || pageDisposed || signal.aborted) {
           await releaseSession(session);
+          checkAbort(signal);
           assertPageActive();
           throw new Error(webGpuFailureReason);
         }
@@ -2089,7 +1831,14 @@
         return session;
       } catch (err) {
         assertPageActive();
+        checkAbort(signal);
         reason = errorMessage(err);
+        if (resetUnusedOrt()) {
+          webGpuFailureReason = reason;
+          maybeDestroyUnusedWebGpuDevice();
+          await ensureOrtLoaded('ort.wasm.min.js', signal);
+          checkAbort(signal);
+        }
         console.warn(`[kuzushiji-demo] WebGPU init failed for ${key}, falling back to WASM:`, err);
       }
     }
@@ -2127,16 +1876,25 @@
           updateBackendReadout();
           return mobileSession;
         }
-        const webGpuProbe = await probeWebGpuOnce();
-        assertPageActive();
-        const canUseWebGpuNow = !(ENV.isMobile && !ENABLE_MOBILE_WEBGPU) &&
-          webGpuProbe.available && webGpuDevice && !webGpuFailureReason;
-        await ensureOrtLoaded(canUseWebGpuNow ? 'ort.webgpu.min.js' : 'ort.wasm.min.js');
-        assertPageActive();
+        const webGpuProbe = await probeWebGpuOnce(signal);
+        checkAbort(signal);
+        const gpu = webGpuProbe.available && webGpuDevice && !webGpuFailureReason;
+        try {
+          await ensureOrtLoaded(gpu ? 'ort.webgpu.min.js' : 'ort.wasm.min.js', signal);
+        } catch (error) {
+          checkAbort(signal);
+          if (!gpu || ortScriptTimedOut) throw error;
+          webGpuFailureReason = `WebGPU 実行環境の取得失敗: ${errorMessage(error)}`;
+          maybeDestroyUnusedWebGpuDevice();
+          await ensureOrtLoaded('ort.wasm.min.js', signal);
+        }
+        checkAbort(signal);
         const bytes = await fetchModelWithProgress(MODEL_URLS[key], label, basePct, spanPct, signal);
-        const session = await createSessionWithFallback(bytes, key, label, webGpuProbe);
-        if (pageDisposed) {
+        checkAbort(signal);
+        const session = await createSessionWithFallback(bytes, key, label, webGpuProbe, signal);
+        if (pageDisposed || signal.aborted) {
           await releaseSession(session);
+          checkAbort(signal);
           assertPageActive();
         }
         state.sessions[key] = session;
@@ -2173,7 +1931,7 @@
   function toOrtFeeds(feeds) {
     const ortFeeds = {};
     for (const [name, feed] of Object.entries(feeds)) {
-      ortFeeds[name] = new window.ort.Tensor(feed.type, feed.data, feed.dims);
+      ortFeeds[name] = new ortRuntime.Tensor(feed.type, feed.data, feed.dims);
     }
     return ortFeeds;
   }
@@ -2182,7 +1940,7 @@
    * @param {Stage} key
    * @param {Record<string, CpuInput>} feeds 段の再試行が終わるまで呼び出し側が保持する CPU 入力
    */
-  async function runSessionWithFallback(key, signal, feeds, readOutputs, cleanupResult = null) {
+  async function runSessionWithFallback(key, signal, operation, feeds, readOutputs, cleanupResult = null) {
     checkAbort(signal);
     const session = state.sessions[key] || await ensureSession(key, signal);
     checkAbort(signal);
@@ -2193,49 +1951,51 @@
       let outputs = {};
       try {
         outputs = await activeSession.run(ortFeeds || feeds);
-        const runMs = performance.now() - started;
         checkAbort(signal);
-        return await readOutputs(outputs, runMs);
+        if (ortFeeds) await validateOrtOutputs(key, feeds, outputs, signal);
+        return await readOutputs(outputs, performance.now() - started);
       } finally {
         Object.values(outputs).forEach(disposeTensor);
         if (ortFeeds) Object.values(ortFeeds).forEach(disposeTensor);
       }
     };
-    if (session.isWebGl) return runWebGlStageWithFallback(key, signal, session, run, cleanupResult);
+    const attemptStart = performance.now();
+    if (session.isWebGl) return runWebGlStageWithFallback(key, signal, session, run, cleanupResult, operation, attemptStart);
     if (state.backends[key] !== 'webgpu') return run(session);
 
     try {
       if (webGpuFailureReason) throw new Error(webGpuFailureReason);
-      return await withWebGpuGuard(
-        key,
-        async () => {
-          const result = await run(session);
-          if (pageDisposed || webGpuFailureReason) {
-            cleanupResult?.(result);
-            assertPageActive();
-            throw new Error(webGpuFailureReason);
-          }
-          return result;
-        },
-        (res) => cleanupResult?.(res)
-      );
+      const result = await run(session);
+      if (pageDisposed || webGpuFailureReason) {
+        cleanupResult?.(result);
+        assertPageActive();
+        throw new Error(webGpuFailureReason);
+      }
+      return result;
     } catch (err) {
+      checkAbort(signal);
       assertPageActive();
+      operation.failedAttemptMs += performance.now() - attemptStart;
       const msg = webGpuFailureReason || errorMessage(err);
       console.warn(`[kuzushiji-demo] WebGPU run() failed for ${key}, retrying on WASM:`, err);
       state.sessions[key] = null;
       state.backends[key] = null;
       await releaseSession(session);
       maybeDestroyUnusedWebGpuDevice();
+      checkAbort(signal);
       assertPageActive();
-      const { label, basePct, spanPct } = MODEL_LOAD[key];
-      const bytes = (key === 'det' ? null : state.modelBytes[key]) ??
-        await fetchModelWithProgress(MODEL_URLS[key], label, basePct, spanPct, signal);
-      if (key !== 'det') state.modelBytes[key] = null;
-      showOverlay(`${label} を WASM（CPU）で初期化しています`, 'WebGPU エラーのため WASM で再試行します。');
-      const wasmSession = await createWasmSession(bytes);
-      if (pageDisposed) {
+      const wasmSession = await measureSetup(operation, async () => {
+        const { label, basePct, spanPct } = MODEL_LOAD[key];
+        const bytes = (key === 'det' ? null : state.modelBytes[key]) ??
+          await fetchModelWithProgress(MODEL_URLS[key], label, basePct, spanPct, signal);
+        checkAbort(signal);
+        if (key !== 'det') state.modelBytes[key] = null;
+        showOverlay(`${label} を WASM（CPU）で初期化しています`, 'WebGPU エラーのため WASM で再試行します。');
+        return createWasmSession(bytes);
+      });
+      if (pageDisposed || signal.aborted) {
         await releaseSession(wasmSession);
+        checkAbort(signal);
         assertPageActive();
       }
       state.sessions[key] = wasmSession;
@@ -2252,15 +2012,15 @@
    * 保持中の同じ CPU 入力で WASM を 1 回だけ実行します（前段は再実行せず、再帰的な切替もしません）。
    * @param {Stage} key
    */
-  async function runWebGlStageWithFallback(key, signal, session, run, cleanupResult) {
+  async function runWebGlStageWithFallback(key, signal, session, run, cleanupResult, operation, attemptStart) {
     let webGlMessage;
     try {
       if (webGl.failureReason) throw new Error(webGl.failureReason);
       return await withWebGlGuard(key, signal, () => run(session), (res) => cleanupResult?.(res));
     } catch (err) {
       checkAbort(signal);
-      if (err?.name === 'AbortError') throw err;
       escalateWebGlFailure(err);
+      operation.failedAttemptMs += performance.now() - attemptStart;
       webGlMessage = webGl.failureReason || errorMessage(err);
       console.warn(`[kuzushiji-demo] WebGL run failed for ${key}, retrying on WASM:`, err);
     }
@@ -2273,14 +2033,14 @@
     const { label, basePct, spanPct } = MODEL_LOAD[key];
     state.fallbackReasons[key] = `WebGL 推論時エラー: ${webGlMessage}`;
     try {
-      const wasmSession = await createOrtWasmSessionFor(key, label, basePct, spanPct, signal, 'WebGL エラーのため WASM で再試行します。');
+      const wasmSession = await measureSetup(operation, () =>
+        createOrtWasmSessionFor(key, label, basePct, spanPct, signal, 'WebGL エラーのため WASM で再試行します。'));
       state.sessions[key] = wasmSession;
       state.backends[key] = 'wasm';
       updateBackendReadout();
       return await run(wasmSession);
     } catch (wasmErr) {
       checkAbort(signal);
-      if (wasmErr?.name === 'AbortError') throw wasmErr;
       throw new Error(`${STAGE_LABELS[key]}を実行できませんでした（WebGL: ${webGlMessage} / WASM: ${errorMessage(wasmErr)}）`);
     }
   }
@@ -2470,13 +2230,39 @@
     return detections;
   }
 
-  /**
-   * Run Stage 2 (Char GNN) + Stage 3 (Col Transformer) + JS graph/chain/beam on a thresholded prefix.
-   */
-  async function executeReadingOrder(activeBoxes, activeRoiSlice, newW, newH, signal) {
+  /** @typedef {'skipped'|'completed'|'failed'|'reused'} StageResult */
+  /** @typedef {{started: number, setupMs: number, failedAttemptMs: number, reused: boolean, stages: Record<Stage, StageResult>}} Operation */
+  /** @param {boolean} reused @returns {Operation} */
+  function beginOperation(reused) {
+    state.operationId++;
+    return {
+      started: performance.now(), setupMs: 0, failedAttemptMs: 0, reused,
+      stages: { det: reused ? 'reused' : 'skipped', charGnn: 'skipped', colTf: 'skipped' },
+    };
+  }
+
+  /** @template T @param {Operation} operation @param {() => Promise<T>} prepare */
+  async function measureSetup(operation, prepare) {
+    const start = performance.now();
+    try {
+      return await prepare();
+    } finally {
+      operation.setupMs += performance.now() - start;
+    }
+  }
+
+  /** @param {Stage} key @param {AbortSignal} signal @param {Operation} operation */
+  async function prepareStage(key, signal, operation) {
+    operation.stages[key] = 'failed';
+    showOverlay(`${STAGE_LABELS[key]}モデルを準備しています`, '初回はモデルの取得と初期化に時間がかかります。');
+    await measureSetup(operation, () => ensureSession(key, signal));
+    checkAbort(signal);
+    showOverlay(`${STAGE_LABELS[key]}モデルを実行しています`, '処理が終わるまでお待ちください。');
+  }
+
+  async function executeReadingOrder(activeBoxes, activeRoiSlice, newW, newH, signal, operation) {
     const n = activeBoxes.length;
-    const breakdown = { knnMs: 0, charGnnMs: null, chainsMs: 0, colInMs: 0, colTfMs: null, beamMs: 0, totalMs: 0 };
-    const tTotal0 = performance.now();
+    const breakdown = { knnMs: 0, charGnnMs: null, chainsMs: 0, colInMs: 0, colTfMs: null, beamMs: 0 };
 
     if (n === 0) {
       return { orderedDetections: [], columns: [], breakdown };
@@ -2486,7 +2272,7 @@
       return { orderedDetections: [only], columns: [[0]], breakdown };
     }
 
-    await ensureSession('charGnn', signal);
+    await prepareStage('charGnn', signal, operation);
     checkAbort(signal);
 
     // 1. JS k-NN graph & character geometric features
@@ -2495,7 +2281,6 @@
     breakdown.knnMs = performance.now() - tKnn0;
 
     // 2. Stage 2: Char GNN ONNX
-    const tChar0 = performance.now();
     /** @type {Record<string, CpuInput>} */
     const charFeeds = {
       roi_pooled: { type: 'float32', data: new Float32Array(activeRoiSlice), dims: [n, ROI_DIM] },
@@ -2504,12 +2289,15 @@
       knn_valid_f: { type: 'float32', data: graph.knnValidF, dims: [n, KNN_K] },
       edge_attr: { type: 'float32', data: graph.edgeAttr, dims: [n, KNN_K, 10] },
     };
-    const { charHData, nextLogitsData } = await runSessionWithFallback('charGnn', signal, charFeeds, async (outputs) => ({
-      charHData: await copyAndDisposeOutput(signal, outputs, 'char_h'),
-      nextLogitsData: await copyAndDisposeOutput(signal, outputs, 'next_logits'),
-    }));
+    const { charHData, nextLogitsData } = await runSessionWithFallback('charGnn', signal, operation, charFeeds, async (outputs, runMs) => {
+      const start = performance.now();
+      const charHData = await copyAndDisposeOutput(signal, outputs, 'char_h');
+      const nextLogitsData = await copyAndDisposeOutput(signal, outputs, 'next_logits');
+      breakdown.charGnnMs = runMs + performance.now() - start;
+      return { charHData, nextLogitsData };
+    });
     checkAbort(signal);
-    breakdown.charGnnMs = performance.now() - tChar0;
+    operation.stages.charGnn = 'completed';
 
     // 3. JS Character chain decoding
     const tCh0 = performance.now();
@@ -2521,7 +2309,7 @@
     if (m <= 1) {
       colOrder = m === 1 ? [0] : [];
     } else {
-      await ensureSession('colTf', signal);
+      await prepareStage('colTf', signal, operation);
       checkAbort(signal);
 
       // 4. JS Column geometric inputs
@@ -2530,7 +2318,6 @@
       breakdown.colInMs = performance.now() - tCi0;
 
       // 5. Stage 3: Column Pooling + Column Transformer ONNX
-      const tCol0 = performance.now();
       /** @type {Record<string, CpuInput>} */
       const colFeeds = {
         char_h: { type: 'float32', data: charHData, dims: [n, 256] },
@@ -2541,12 +2328,15 @@
         pair_feat: { type: 'float32', data: ci.pairFeat, dims: [m, m, 8] },
         trans_keep_mask: { type: 'float32', data: ci.transKeepMask, dims: [m + 1, m + 1] },
       };
-      const { colTransData, colOrderAData } = await runSessionWithFallback('colTf', signal, colFeeds, async (outputs) => ({
-        colTransData: await copyAndDisposeOutput(signal, outputs, 'col_trans_logits'),
-        colOrderAData: await copyAndDisposeOutput(signal, outputs, 'col_order_a'),
-      }));
+      const { colTransData, colOrderAData } = await runSessionWithFallback('colTf', signal, operation, colFeeds, async (outputs, runMs) => {
+        const start = performance.now();
+        const colTransData = await copyAndDisposeOutput(signal, outputs, 'col_trans_logits');
+        const colOrderAData = await copyAndDisposeOutput(signal, outputs, 'col_order_a');
+        breakdown.colTfMs = runMs + performance.now() - start;
+        return { colTransData, colOrderAData };
+      });
       checkAbort(signal);
-      breakdown.colTfMs = performance.now() - tCol0;
+      operation.stages.colTf = 'completed';
 
       // 6. JS BigInt Beam Search
       const tBeam0 = performance.now();
@@ -2576,7 +2366,6 @@
       orderedColumns.push(colIndices);
     }
 
-    breakdown.totalMs = performance.now() - tTotal0;
     return { orderedDetections, columns: orderedColumns, breakdown };
   }
 
@@ -2736,7 +2525,27 @@
     };
   }
 
-  function updateMetricsAndTelemetry(thresh) {
+  function runtimeDiagnostics() {
+    return {
+      guardState: null,
+      webGpuFailureReason,
+      webGl: webGlDiagnostics(),
+      webGlGuardState: { pin: readWebGlPin().record, inflight: collectWebGlInflights().entries.map((e) => e.record) },
+      sessions: STAGES.filter((key) => state.sessions[key]),
+    };
+  }
+
+  function currentRuntime() {
+    return {
+      ...runtimeDiagnostics(),
+      busy: isImageBusy(),
+      activeWebGlStage: activeWebGlOp?.stage ?? null,
+      memory: webGl.ready ? window.tf.memory() : null,
+    };
+  }
+
+  /** @param {number} thresh @param {Operation} operation */
+  function updateMetricsAndTelemetry(thresh, operation) {
     const page = state.cachedPage;
     if (!page) return;
     const n = state.currentDetections.length;
@@ -2747,44 +2556,40 @@
       ? `${n.toLocaleString('ja-JP')} 字 / ${m.toLocaleString('ja-JP')} 列`
       : `${n.toLocaleString('ja-JP')} 字`;
 
-    const roMs = state.lastRoTiming ? state.lastRoTiming.totalMs + page.roiAllMs : 0;
-    const totalMs = page.detInferMs + roMs;
+    const b = state.lastRoTiming;
+    const totalMs = performance.now() - operation.started;
+    const roMs = b ? b.knnMs + (b.charGnnMs ?? 0) + b.chainsMs + b.colInMs + (b.colTfMs ?? 0) + b.beamMs : null;
+    const detMs = operation.reused ? 0 : page.detInferMs + page.roiAllMs + page.preprocessMs;
+    const computeMs = roMs === null ? null : detMs + roMs;
     el.metricInferMs.textContent = `${Math.round(totalMs).toLocaleString('ja-JP')} ms`;
 
+    /** @param {Stage} key */
     const tag = (key) => state.backends[key] === 'webgpu' ? 'GPU' : state.backends[key] === 'webgl' ? 'WebGL' : 'WASM';
-    const detDetail = `内訳: 検出 ${Math.round(page.detInferMs).toLocaleString('ja-JP')} ms [${tag('det')}]`;
-    if (state.lastRoTiming) {
-      const b = state.lastRoTiming;
-      const gnnTotal = Math.round(page.roiAllMs + b.totalMs);
-      const details = [];
-      if (b.charGnnMs !== null) details.push(`文字GNN ${Math.round(b.charGnnMs)} ms [${tag('charGnn')}]`);
-      if (b.colTfMs !== null) details.push(`列TF ${Math.round(b.colTfMs)} ms [${tag('colTf')}]`);
-      const roDetail = details.length ? details.join(' / ') : `JS ${gnnTotal} ms`;
-      el.metricInferMs.title =
-        `前処理 ${Math.round(page.preprocessMs)} ms / 検出 ${Math.round(page.detInferMs)} ms / ` +
-        `読み順計 ${gnnTotal} ms（RoI ${Math.round(page.roiAllMs)} + kNN ${Math.round(b.knnMs)} + ` +
-        `文字GNN ${Math.round(b.charGnnMs)} + 列TF ${Math.round(b.colTfMs)} + ビーム ${Math.round(b.beamMs)} ms）`;
-      el.timingBreakdown.textContent = `${detDetail} ＋ 読み順 ${gnnTotal.toLocaleString('ja-JP')} ms（${roDetail}）`;
-    } else {
-      el.metricInferMs.title = `前処理 ${Math.round(page.preprocessMs)} ms / 検出 ${Math.round(page.detInferMs)} ms`;
-      el.timingBreakdown.textContent = detDetail;
-    }
-
-    window.__KUZUSHIJI_DEMO_STATE__ = {
+    /** @param {Stage} key @param {number | null} ms */
+    const stageTime = (key, ms) => ms == null ? '未実行' : `${Math.round(ms)} ms [${tag(key)}]`;
+    const detDetail = operation.reused ? '検出・RoI 再利用' : `検出 ${stageTime('det', page.detInferMs)}`;
+    const roDetail = b ? `文字GNN ${stageTime('charGnn', b.charGnnMs)} / 列TF ${stageTime('colTf', b.colTfMs)}` : '読み順 未完';
+    const retry = operation.failedAttemptMs > 0 ? ` / 退避前の試行 ${Math.round(operation.failedAttemptMs)} ms` : '';
+    const setup = `取得・初期化 ${Math.round(operation.setupMs)} ms${retry}`;
+    el.metricInferMs.title = `今回の経過 ${el.metricInferMs.textContent} / ${setup} / ${detDetail} / ${roDetail}`;
+    el.timingBreakdown.textContent = `内訳: ${detDetail} / ${setup} / 計算 ${computeMs === null ? '未完' : `${Math.round(computeMs)} ms`}`;
+    el.timingBreakdown.title = el.metricInferMs.title;
+    el.metricTensor.textContent = `${page.padW}×${page.padH}`;
+    const snapshot = {
+      imageId: state.imageId,
+      operationId: state.operationId,
+      setupMs: operation.setupMs,
+      failedAttemptMs: operation.failedAttemptMs,
+      computeMs,
+      reusedDetection: operation.reused,
+      stages: { ...operation.stages },
       env: { ...ENV },
       backend: state.backends.det,
       backends: { ...state.backends },
       fallbackReasons: { ...state.fallbackReasons },
       loadedOrtBundle: state.loadedOrtBundle,
-      get guardState() { return readWebGpuGuard(); },
-      get webGpuFailureReason() { return webGpuFailureReason; },
-      get webGl() { return webGlDiagnostics(); },
-      get webGlGuardState() {
-        return { pin: readWebGlPin().record, inflight: collectWebGlInflights().entries.map((e) => e.record) };
-      },
-      get orderedBoxes() {
-        return state.currentDetections.map((b) => ({ order: b.order, col: b.col, x: b.x, y: b.y, w: b.w, h: b.h, score: b.score }));
-      },
+      ...runtimeDiagnostics(),
+      orderedBoxes: state.currentDetections.map(({ order, col, x, y, w, h, score }) => ({ order, col, x, y, w, h, score })),
       readingOrderAvailable: state.readingOrderAvailable,
       readingOrderError: state.readingOrderError,
       imageTitle: state.currentMeta?.title || '',
@@ -2797,7 +2602,7 @@
       columnsCount: m,
       detInferMs: Math.round(page.detInferMs * 10) / 10,
       roiAllMs: Math.round(page.roiAllMs * 10) / 10,
-      readingOrderMs: state.lastRoTiming ? Math.round((state.lastRoTiming.totalMs + page.roiAllMs) * 10) / 10 : null,
+      readingOrderMs: roMs === null ? null : Math.round((roMs + (operation.reused ? 0 : page.roiAllMs)) * 10) / 10,
       totalInferMs: Math.round(totalMs * 10) / 10,
       readingOrderBreakdown: state.lastRoTiming
         ? {
@@ -2821,12 +2626,14 @@
         score: Math.round(b.score * 1000) / 1000,
       })),
     };
+    state.result = { backends: { ...snapshot.backends }, fallbackReasons: { ...snapshot.fallbackReasons }, stages: { ...snapshot.stages } };
+    window.__KUZUSHIJI_DEMO_STATE__ = snapshot;
   }
 
   /**
    * Single-flight threshold update & reading-order execution (prevents concurrent ORT session.run()).
    */
-  async function applyThresholdAndReadingOrder(thresh, signal = imagePageSignal()) {
+  async function applyThresholdAndReadingOrder(thresh, signal = imagePageSignal(), operation = beginOperation(true)) {
     const page = state.cachedPage;
     if (!page || signal.aborted) return;
     state.roRunning = true;
@@ -2837,10 +2644,10 @@
       while (count < all.length && all[count].score >= thresh) count++;
       const activeBoxes = all.slice(0, count);
       let result = null;
-      if (state.readingOrderAvailable) {
+      if (RO && (state.isRunning || state.readingOrderAvailable)) {
         try {
           const roiSlice = page.allRoiPooled.subarray(0, count * ROI_DIM);
-          result = await executeReadingOrder(activeBoxes, roiSlice, page.newW, page.newH, signal);
+          result = await executeReadingOrder(activeBoxes, roiSlice, page.newW, page.newH, signal, operation);
           checkAbort(signal);
         } catch (err) {
           if (signal.aborted) {
@@ -2850,27 +2657,31 @@
             }
             return;
           }
-          if (err?.name === 'AbortError') throw err;
           console.warn('[kuzushiji-demo] Reading-order failed; degrading to detection-only:', err);
           state.readingOrderAvailable = false;
           state.readingOrderError = errorMessage(err);
           maybeDestroyUnusedWebGpuDevice();
         }
       }
+      if (result) {
+        state.readingOrderAvailable = true;
+        state.readingOrderError = '';
+      }
+      state.hasError = false;
       state.hoveredIndex = -1;
       state.currentDetections = result?.orderedDetections ?? activeBoxes;
       state.currentColumns = result?.columns ?? [];
       state.lastRoTiming = result?.breakdown ?? null;
-      if (result && ((result.breakdown.charGnnMs !== null && state.backends.charGnn === 'webgpu') ||
-        (result.breakdown.colTfMs !== null && state.backends.colTf === 'webgpu'))) {
-        markWebGpuPageSucceeded();
-      }
-      el.hoverInfo.textContent = result ? 'ボックスにカーソルを合わせると読み順・列番号・スコアを表示します'
-        : 'ボックスにカーソルを合わせるとスコアを表示します';
+      showInspectionHint();
       state.appliedThresh = thresh;
+      updateMetricsAndTelemetry(thresh, operation);
       updateBackendReadout();
-      updateMetricsAndTelemetry(thresh);
       renderCanvas();
+    } catch (err) {
+      if (signal.aborted) return;
+      if (state.isRunning) throw err;
+      restoreAppliedThreshold();
+      reportError('閾値の適用に失敗しました', err);
     } finally {
       state.roRunning = false;
       if (!state.isRunning && !pageDisposed) {
@@ -2896,7 +2707,8 @@
     if (!state.currentImage || isImageBusy()) return;
     if (signal.aborted) return;
     state.isRunning = true;
-    state.retryDetectionOnInput = false;
+    const operation = beginOperation(false);
+    state.retryDetectionOnInput = true;
     state.hasError = false;
     el.rerunBtn.disabled = true;
     // Release previous page's cached tensors before starting new inference
@@ -2904,11 +2716,7 @@
 
     let prep = null;
     try {
-      if (RO && !state.readingOrderAvailable) {
-        state.readingOrderAvailable = true;
-        state.readingOrderError = '';
-      }
-      await ensureSession('det', signal);
+      await prepareStage('det', signal, operation);
       checkAbort(signal);
       updateBackendReadout();
       const backendLabel = state.backends.det === 'webgpu' ? 'WebGPU'
@@ -2928,10 +2736,8 @@
       prep = preprocessImage(state.currentImage);
       const preprocessMs = performance.now() - tPre0;
 
-      el.metricTensor.textContent = `${prep.padW}×${prep.padH}`;
-
       const detRes = await runSessionWithFallback(
-        'det', signal,
+        'det', signal, operation,
         { images: prep.input },
         async (outputs, runMs) => {
           const tRead0 = performance.now();
@@ -2941,7 +2747,7 @@
           const offData = await copyAndDisposeOutput(signal, outputs, 'off');
           let featData = null;
           let featTensor = null;
-          if (outputs.feat && state.readingOrderAvailable) {
+          if (outputs.feat && RO) {
             const isGpuFeat = outputs.feat.location === 'gpu-buffer';
             featData = await outputs.feat.getData(); // GPU 読み戻しはガード内で実行し、特徴マップ自体は複製しない
             checkAbort(signal);
@@ -2979,7 +2785,7 @@
           prep.origW,
           prep.origH
         );
-        if (detRes.featData && state.readingOrderAvailable && allCandidates.length > 0) {
+        if (detRes.featData && RO && allCandidates.length > 0) {
           showOverlay('文字特徴（RoIAlign）と読み順 GNN を実行しています', `候補 ${allCandidates.length} 字の特徴を抽出中...`);
           await new Promise((resolve) => setTimeout(resolve, 16));
           checkAbort(signal);
@@ -3011,29 +2817,25 @@
         roiAllMs,
       };
 
-      const thresh = parseFloat(el.threshSlider.value);
+      operation.stages.det = 'completed';
+      state.retryDetectionOnInput = false;
+      const thresh = state.desiredThresh;
       state.pendingRoThresh = null;
-      await applyThresholdAndReadingOrder(thresh, signal);
+      await applyThresholdAndReadingOrder(thresh, signal, operation);
       checkAbort(signal);
       assertPageActive();
-      const timing = state.lastRoTiming;
-      if (!state.readingOrderError && (state.backends.det === 'webgpu' ||
-        (timing?.charGnnMs != null && state.backends.charGnn === 'webgpu') ||
-        (timing?.colTfMs != null && state.backends.colTf === 'webgpu'))) {
-        markWebGpuPageSucceeded();
-      }
-      updateBackendReadout();
       hideOverlay();
     } catch (err) {
       if (pageDisposed) return;
-      if (signal.aborted || err?.name === 'AbortError') {
+      if (signal.aborted) {
         // BFCache への退避で WebGL 資源を解放したため中止しました。復帰後に再推論できます。
         updateBackendReadout();
         hideOverlay();
-        el.hoverInfo.textContent = 'ページを離れたため推論を中止しました。「再推論」で再実行できます';
+        el.hoverInfo.textContent = `ページを離れたため推論を中止しました。${state.result ? '前回の結果を表示しています。' : ''}「再推論」で再実行できます`;
         return;
       }
       console.error('[kuzushiji-demo] Inference failed:', err);
+      restoreAppliedThreshold();
       reportError('推論エラー', err, '推論エラーが発生しました');
     } finally {
       state.isRunning = false;
@@ -3042,31 +2844,43 @@
     }
   }
 
+  /** @typedef {{superseded?: boolean, failed?: boolean, message?: string} | void} LoadResult */
+  /** @typedef {() => Promise<LoadResult>} LoadTask */
+  /** @type {{load: LoadTask, signal: AbortSignal, resolve: (value: LoadResult | Promise<LoadResult>) => void, cancel: () => void} | null} */
   let pendingExternalLoad = null;
-  let isLoadingImage = false;
+  /** @type {AbortController | null} */
+  let imageLoad = null;
 
   function takePendingExternalLoad() {
     const next = pendingExternalLoad;
     pendingExternalLoad = null;
+    el.waitingInput.hidden = true;
     next?.signal?.removeEventListener('abort', next.cancel);
     return next;
   }
 
   function startPendingInput() {
-    if (isImageBusy() || webGl.suspended) return;
+    if (isImageBusy() || pageLifetime.signal.aborted) return;
     const next = takePendingExternalLoad();
+    // 読込の開始だけでは旧画像が残る。希望値は次の検出または旧画像の再計算で消費する。
+    if (next) {
+      next.resolve(next.load());
+      return;
+    }
     const thresh = state.pendingRoThresh;
     state.pendingRoThresh = null;
-    // 新しい画像は現在のスライダー値で推論するため、前の画像での再計算は不要です。
-    if (next) next.resolve(next.load());
-    else if (thresh !== null) {
+    if (thresh !== null && (!state.result || thresh !== state.appliedThresh)) {
       if (state.cachedPage) void applyThresholdAndReadingOrder(thresh);
       else if (state.retryDetectionOnInput) void runInferenceOnCurrentImage();
     }
   }
 
-  function queueImageLoad(load, signal) {
+  /** @param {LoadTask} load @param {AbortSignal} signal @param {string} title @returns {Promise<LoadResult>} */
+  function queueImageLoad(load, signal, title) {
+    imageLoad?.abort();
     takePendingExternalLoad()?.resolve({ superseded: true });
+    el.waitingInput.textContent = `次の画像を待機中：${title}`;
+    el.waitingInput.hidden = false;
     return new Promise((resolve) => {
       const cancel = () => takePendingExternalLoad()?.resolve({ superseded: true });
       pendingExternalLoad = { load, signal, resolve, cancel };
@@ -3075,7 +2889,7 @@
   }
 
   function isImageBusy() {
-    return !ingressReady || pageDisposed || isLoadingImage || state.isRunning || state.roRunning;
+    return !ingressReady || pageDisposed || Boolean(imageLoad) || state.isRunning || state.roRunning;
   }
 
   function revokeObjectUrl() {
@@ -3085,11 +2899,16 @@
     }
   }
 
+  /** @typedef {{kind: string, sampleId?: string, title: string, source: string, mimeType: string}} ImageMeta */
+  /** @param {string} src @param {ImageMeta} meta @param {AbortSignal | undefined} signal @param {AbortSignal} pageSignal */
   async function loadSourceImage(src, meta, signal, pageSignal = imagePageSignal()) {
     assertPageActive();
-    isLoadingImage = true;
+    imageLoad = new AbortController();
+    el.cancelImage.hidden = false;
     el.rerunBtn.disabled = true;
-    const scoped = createScopedSignal(signal, pageSignal);
+    showOverlay('画像を読み込んでいます', meta.title);
+    const parent = createScopedSignal(signal, pageSignal);
+    const scoped = createScopedSignal(imageLoad.signal, parent.signal);
     let createdObjectUrl = null;
     try {
       const img = await loadImageFromUrl(src, scoped.signal);
@@ -3099,22 +2918,19 @@
         ? await downscaleImageIfNeeded(img, MAX_IMAGE_LONG_SIDE, scoped.signal, meta?.mimeType || '')
         : { img, origW: img.naturalWidth, origH: img.naturalHeight, wasDownscaled: false, objectUrl: null };
       createdObjectUrl = objectUrl || null;
-      if (pageDisposed || scoped.signal.aborted) {
-        if (createdObjectUrl) {
-          URL.revokeObjectURL(createdObjectUrl);
-          createdObjectUrl = null;
-        }
-        assertPageActive();
-        throw abortReason(scoped.signal);
-      }
-      if (wasDownscaled) {
-        revokeObjectUrl();
-        state.objectUrl = createdObjectUrl;
-        createdObjectUrl = null;
-      }
-
+      checkAbort(scoped.signal);
+      assertPageActive();
+      revokeObjectUrl();
+      state.objectUrl = createdObjectUrl || (src.startsWith('blob:') ? src : null);
+      createdObjectUrl = null;
+      el.imageError.hidden = true;
+      state.imageId++;
+      state.selectedSampleId = meta.sampleId ?? null;
+      updateSampleRadioUI();
       state.retryDetectionOnInput = false;
-      state.appliedThresh = parseFloat(el.threshSlider.value);
+      state.appliedThresh = state.desiredThresh;
+      state.readingOrderAvailable = Boolean(RO);
+      state.readingOrderError = RO ? '' : 'reading_order.js が読み込まれていません';
       state.currentImage = finalImg;
       state.currentMeta = meta;
       state.hasError = false;
@@ -3129,14 +2945,26 @@
         ? `${meta.source}（${origW}×${origH}px → ${finalSize} に縮小）`
         : `${meta.source}（${finalSize}）`;
       resetResultMetrics();
+      el.hoverInfo.textContent = '';
       renderCanvas();
+      window.dispatchEvent(new CustomEvent('kuzushiji:sourcechange', {
+        detail: { kind: meta.kind, sampleId: meta.sampleId, imageId: state.imageId },
+      }));
+      return true;
     } catch (err) {
-      if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
-      revokeObjectUrl();
-      throw err;
+      if (!scoped.signal.aborted) throw err;
+      if (!state.currentImage && !pageDisposed) {
+        el.currentImageTitle.textContent = '画像の読み込みを中止しました。サンプルか画像ファイルを選び直してください';
+      }
+      return false;
     } finally {
+      if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
+      if (src.startsWith('blob:') && state.objectUrl !== src) URL.revokeObjectURL(src);
+      hideOverlay();
       scoped.cleanup();
-      isLoadingImage = false;
+      parent.cleanup();
+      imageLoad = null;
+      el.cancelImage.hidden = true;
       el.rerunBtn.disabled = pageDisposed || !state.currentImage;
     }
   }
@@ -3177,7 +3005,6 @@
     try {
       const resizedImg = await loadImageFromUrl(objectUrl, signal);
       if (pageDisposed || signal?.aborted) {
-        URL.revokeObjectURL(objectUrl);
         assertPageActive();
         throw abortReason(signal);
       }
@@ -3196,7 +3023,13 @@
       }
       const img = new Image();
       img.decoding = 'async';
+      const timer = window.setTimeout(() => {
+        cleanup();
+        img.removeAttribute('src');
+        reject(new Error('画像の読み込みがタイムアウトしました。再度お試しください。'));
+      }, 45000);
       const cleanup = () => {
+        clearTimeout(timer);
         img.onload = null;
         img.onerror = null;
         signal?.removeEventListener('abort', cancel);
@@ -3213,75 +3046,84 @@
       };
       img.onerror = () => {
         cleanup();
-        reject(new Error(`画像の読み込みに失敗しました: ${src}`));
+        reject(new Error('画像の読み込みに失敗しました。画像の形式や破損をご確認ください。'));
       };
       img.src = src;
     });
   }
 
   function imagePageSignal() {
-    return isMobile ? webGl.lifetime.signal : pageAbortController.signal;
+    return pageLifetime.signal;
   }
 
-  async function selectSample(sample, notify = true, signal = imagePageSignal()) {
+  /** @param {string} name @param {string} reason */
+  function showImageError(name, reason) {
+    const retained = state.currentImage ? '前の画像を維持しています。' : '画像を選び直してください。';
+    document.getElementById('imageErrorText').textContent = `${name}：${reason} ${retained}`;
+    el.imageError.hidden = false;
+    if (ingressReady && !isImageBusy() && !state.currentImage) hideOverlay();
+  }
+
+  function requestLocalImage() {
+    el.imageError.hidden = true;
+    window.dispatchEvent(new Event('kuzushiji:localrequest'));
+  }
+
+  /** @param {typeof SAMPLES[number]} sample @returns {Promise<LoadResult>} */
+  async function selectSample(sample, notify = true, signal = imagePageSignal(), infer = true) {
     if (signal.aborted) return;
-    if (notify) {
-      window.dispatchEvent(new CustomEvent('kuzushiji:sourcechange', {
-        detail: { kind: 'sample', sampleId: sample.id },
-      }));
-    }
-    if (isImageBusy()) return queueImageLoad(() => selectSample(sample, false, signal), signal);
-    revokeObjectUrl();
+    if (notify) requestLocalImage();
+    if (isImageBusy()) return queueImageLoad(() => selectSample(sample, false, signal, infer), signal, sample.title);
     try {
-      await loadSourceImage(sample.src, { title: sample.title, source: sample.meta, mimeType: 'image/jpeg' }, signal);
-      if (signal.aborted) return;
-      state.selectedSampleId = sample.id;
-      updateSampleRadioUI();
-      await runInferenceOnCurrentImage(signal);
-    } catch (err) {
-      if (signal.aborted) return;
-      reportError('画像読込エラー', err, '画像読込エラー');
-      startPendingInput();
-    }
-  }
-
-  async function handleUserFile(file, customMeta = null, signal, notify = true, pageSignal = imagePageSignal()) {
-    if (!file || pageSignal.aborted || signal?.aborted) return { superseded: true };
-    if (!file.type.startsWith('image/')) {
-      showOverlay('未対応のファイル形式です', 'JPEG・PNG・WebP などの画像ファイルを選択してください。');
-      return;
-    }
-    const kind = customMeta?.kind || 'file';
-    if (notify && kind === 'file') {
-      window.dispatchEvent(new CustomEvent('kuzushiji:sourcechange', { detail: { kind } }));
-    }
-    if (isImageBusy()) {
-      return queueImageLoad(() => handleUserFile(file, customMeta, signal, false, pageSignal), signal || pageSignal);
-    }
-    try {
-      revokeObjectUrl();
-      state.objectUrl = URL.createObjectURL(file);
-      await loadSourceImage(state.objectUrl, {
-        title: customMeta?.title || file.name,
-        source: customMeta?.source || `ローカル画像（${(file.size / 1024).toFixed(1)} KB）`,
-        mimeType: file.type,
-      }, signal, pageSignal);
-      if (pageSignal.aborted || signal?.aborted) return { superseded: true };
-      state.selectedSampleId = null;
-      updateSampleRadioUI();
-      if (kind !== 'file') {
-        window.dispatchEvent(new CustomEvent('kuzushiji:sourcechange', { detail: { kind } }));
+      const loaded = await loadSourceImage(sample.src, { kind: 'sample', sampleId: sample.id, title: sample.title, source: sample.meta, mimeType: 'image/jpeg' }, signal);
+      if (!loaded || signal.aborted) return;
+      if (infer) await runInferenceOnCurrentImage(signal);
+      else {
+        updateBackendReadout();
+        el.hoverInfo.textContent = 'サンプルを選択するか「再推論」を押すと推論を開始します（初回推論時にモデルを読み込みます）';
       }
-      await runInferenceOnCurrentImage(pageSignal);
     } catch (err) {
-      if (pageSignal.aborted || signal?.aborted) return { superseded: true };
-      reportError('画像読込エラー', err, '画像読込エラー');
-      return { failed: true };
+      if (signal.aborted) return;
+      showImageError(sample.title, errorMessage(err));
     } finally {
       startPendingInput();
     }
   }
 
+  /** @param {File} file @param {Omit<ImageMeta, 'mimeType'> | null} customMeta
+   * @param {AbortSignal} [signal] @returns {Promise<LoadResult>} */
+  async function handleUserFile(file, customMeta = null, signal, notify = true, pageSignal = imagePageSignal()) {
+    if (!file || pageSignal.aborted || signal?.aborted) return { superseded: true };
+    if (!file.type.startsWith('image/')) {
+      showImageError(file.name, '未対応のファイル形式です。JPEG・PNG・WebP などの画像ファイルを選択してください。');
+      return;
+    }
+    const kind = customMeta?.kind || 'file';
+    if (notify && kind === 'file') {
+      requestLocalImage();
+    }
+    if (isImageBusy()) {
+      return queueImageLoad(() => handleUserFile(file, customMeta, signal, false, pageSignal), signal || pageSignal, customMeta?.title || file.name);
+    }
+    try {
+      const loaded = await loadSourceImage(URL.createObjectURL(file), {
+        kind,
+        title: customMeta?.title || file.name,
+        source: customMeta?.source || `ローカル画像（${(file.size / 1024).toFixed(1)} KB）`,
+        mimeType: file.type,
+      }, signal, pageSignal);
+      if (!loaded || pageSignal.aborted) return { superseded: true };
+      await runInferenceOnCurrentImage(pageSignal);
+    } catch (err) {
+      if (pageSignal.aborted || signal?.aborted) return { superseded: true };
+      if (kind === 'file') showImageError(file.name, errorMessage(err));
+      return { failed: true, message: errorMessage(err) };
+    } finally {
+      startPendingInput();
+    }
+  }
+
+  /** @param {Blob} blob @param {{kind?:string, title?:string, source?:string, fileName?:string, signal?:AbortSignal}} meta */
   function loadIngressBlob(blob, meta = {}) {
     const mime = blob.type.startsWith('image/') ? blob.type : 'image/jpeg';
     const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
@@ -3295,7 +3137,10 @@
 
   function updateSampleRadioUI() {
     const buttons = el.sampleList.querySelectorAll('.sample-option');
+    const target = el.sampleList.contains(document.activeElement) ? document.activeElement :
+      Array.from(buttons).find((btn) => btn.dataset.sampleId === state.selectedSampleId) ?? buttons[0];
     buttons.forEach((btn) => {
+      btn.tabIndex = btn === target ? 0 : -1;
       const active = btn.dataset.sampleId === state.selectedSampleId;
       btn.setAttribute('aria-checked', active ? 'true' : 'false');
     });
@@ -3336,6 +3181,22 @@
       btn.addEventListener('click', () => selectSample(s));
       el.sampleList.appendChild(btn);
     }
+    updateSampleRadioUI();
+    el.sampleList.addEventListener('keydown', (event) => {
+      const buttons = Array.from(el.sampleList.children);
+      const index = buttons.indexOf(event.target);
+      const last = buttons.length - 1;
+      const next = (index + 1) % buttons.length;
+      const prev = (index + last) % buttons.length;
+      /** @type {Record<string, number>} */
+      const keys = { ArrowLeft: prev, ArrowUp: prev, ArrowRight: next, ArrowDown: next, Home: 0, End: last };
+      if (!Object.hasOwn(keys, event.key)) return;
+      event.preventDefault();
+      const target = buttons[keys[event.key]];
+      target.focus();
+      updateSampleRadioUI();
+      target.click();
+    });
   }
 
   function bindFileEvents() {
@@ -3374,27 +3235,69 @@
     });
   }
 
+  /** @param {number} value */
+  function displayThreshold(value) {
+    state.desiredThresh = value;
+    el.threshSlider.value = String(value);
+    el.threshValue.textContent = value.toFixed(2);
+    const ratio = (value - MIN_SLIDER_THRESH) / (MAX_SLIDER_THRESH - MIN_SLIDER_THRESH);
+    document.getElementById('sliderControl').style.setProperty('--slider-ratio', ratio.toFixed(4));
+  }
+
+  function restoreAppliedThreshold() {
+    if (state.pendingRoThresh === null && state.result) displayThreshold(state.appliedThresh);
+  }
+
+  function requestThreshold() {
+    const value = el.threshSlider.valueAsNumber;
+    if (imagePageSignal().aborted || value === state.desiredThresh) return;
+    displayThreshold(value);
+    state.pendingRoThresh = value;
+    startPendingInput();
+  }
+
+  function showInspectionHint() {
+    el.hoverInfo.textContent = state.readingOrderAvailable
+      ? 'ボックスにカーソルを合わせると読み順・列番号・スコアを表示します'
+      : 'ボックスにカーソルを合わせるとスコアを表示します';
+  }
+
+  /** @param {number} index */
+  function inspectBox(index) {
+    if (index === state.hoveredIndex) return;
+    state.hoveredIndex = index;
+    const b = state.currentDetections[index];
+    if (b) {
+      const orderStr = b.order !== null ? `読み順 #${b.order}（第 ${b.col} 列・${b.posInCol}/${b.colSize} 字目）｜` : '';
+      el.hoverInfo.textContent = `${orderStr}スコア ${b.score.toFixed(3)} ｜ 位置 (${Math.round(b.x)}, ${Math.round(b.y)}) サイズ ${Math.round(b.w)}×${Math.round(b.h)} px`;
+    } else {
+      showInspectionHint();
+    }
+    renderCanvas();
+  }
+
   function bindEvents() {
-    el.threshSlider.value = DEFAULT_SCORE_THRESH.toFixed(2);
-    el.threshValue.textContent = DEFAULT_SCORE_THRESH.toFixed(2);
-
-    el.threshSlider.addEventListener('input', () => {
-      const v = parseFloat(el.threshSlider.value);
-      el.threshValue.textContent = v.toFixed(2);
-      if (imagePageSignal().aborted) return;
-      state.pendingRoThresh = v;
-      startPendingInput();
+    displayThreshold(DEFAULT_SCORE_THRESH);
+    el.threshSlider.addEventListener('input', requestThreshold);
+    el.threshSlider.addEventListener('change', requestThreshold);
+    document.getElementById('dismissImageError').addEventListener('click', () => {
+      el.imageError.hidden = true;
+      el.dropzone.focus();
     });
-
+    document.getElementById('reloadPage').addEventListener('click', () => location.reload());
+    el.cancelImage.addEventListener('click', () => imageLoad?.abort());
+    el.showPrevious.addEventListener('click', () => {
+      hideOverlay();
+      el.canvas.focus();
+    });
     el.toggleBoxes.addEventListener('change', renderCanvas);
     el.toggleOrder.addEventListener('change', renderCanvas);
     el.togglePath.addEventListener('change', renderCanvas);
     el.toggleScores.addEventListener('change', renderCanvas);
     el.rerunBtn.addEventListener('click', () => runInferenceOnCurrentImage());
-    el.webgpuRetryBtn.addEventListener('click', retryWebGpuFromPin);
     el.webglRetryBtn.addEventListener('click', retryWebGlFromPin);
     compactLandscapeQuery?.addEventListener?.('change', () => {
-      if (!state.hasError && !state.isRunning && !state.roRunning && state.cachedPage) {
+      if (!state.hasError && !state.isRunning && !state.roRunning && state.result) {
         updateBackendReadout();
       }
     });
@@ -3416,78 +3319,39 @@
           break;
         }
       }
-      if (hit !== state.hoveredIndex) {
-        state.hoveredIndex = hit;
-        if (hit >= 0) {
-          const b = state.currentDetections[hit];
-          const orderStr = b.order !== null
-            ? `読み順 #${b.order}（第 ${b.col} 列・${b.posInCol}/${b.colSize} 字目）｜`
-            : '';
-          el.hoverInfo.textContent = `${orderStr}スコア ${b.score.toFixed(3)} ｜ 位置 (${Math.round(b.x)}, ${Math.round(b.y)}) サイズ ${Math.round(b.w)}×${Math.round(b.h)} px`;
-        } else {
-          el.hoverInfo.textContent = 'ボックスにカーソルを合わせると読み順・列番号・スコアを表示します';
-        }
-        renderCanvas();
-      }
+      inspectBox(hit);
     });
 
-    el.canvas.addEventListener('mouseleave', () => {
-      if (state.hoveredIndex !== -1) {
-        state.hoveredIndex = -1;
-        el.hoverInfo.textContent = 'ボックスにカーソルを合わせると読み順・列番号・スコアを表示します';
-        renderCanvas();
-      }
+    el.canvas.addEventListener('mouseleave', () => inspectBox(-1));
+    el.canvas.addEventListener('blur', () => inspectBox(-1));
+    el.canvas.addEventListener('keydown', (event) => {
+      const last = state.currentDetections.length - 1;
+      if (last < 0) return;
+      const next = Math.min(last, state.hoveredIndex + 1);
+      const prev = Math.max(0, state.hoveredIndex - 1);
+      /** @type {Record<string, number>} */
+      const keys = { ArrowLeft: prev, ArrowUp: prev, ArrowRight: next, ArrowDown: next, Home: 0, End: last, Escape: -1 };
+      if (!Object.hasOwn(keys, event.key)) return;
+      event.preventDefault();
+      inspectBox(keys[event.key]);
     });
-  }
-
-  async function showInitialSample() {
-    const signal = imagePageSignal();
-    const sample = SAMPLES[0];
-    updateBackendReadout();
-    showOverlay('サンプル画像を読み込んでいます', sample.title);
-    try {
-      await loadSourceImage(sample.src, { title: sample.title, source: sample.meta, mimeType: 'image/jpeg' }, signal);
-      if (signal.aborted) return;
-      updateBackendReadout();
-      hideOverlay();
-      el.rerunBtn.disabled = false;
-      el.hoverInfo.textContent = 'サンプルを選択するか「再推論」を押すと推論を開始します（初回推論時にモデルを読み込みます）';
-    } catch (err) {
-      if (signal.aborted) return;
-      reportError('画像読込エラー', err, '画像読込エラー');
-    } finally {
-      startPendingInput();
-    }
   }
 
   window.addEventListener('pagehide', (event) => {
+    state.pendingRoThresh = null;
+    restoreAppliedThreshold();
+    pageLifetime.abort(new DOMException('ページを離れました', 'AbortError'));
+    takePendingExternalLoad()?.resolve({ superseded: true });
     if (isMobile) {
       // 正常な離脱は異常終了と区別するため、自タブの WebGL 実行中印を解除します（他タブの固定・印は残します）。
       if (activeWebGlOp) {
         finishWebGlOp(activeWebGlOp);
       }
       // BFCache へ入る場合も含め、新規 GPU 操作を止めて WebGL 資源を解放します。
-      webGl.suspended = true;
-      if (state.isRunning && !state.cachedPage) state.retryDetectionOnInput = true;
-      if (state.isRunning || state.roRunning || state.pendingRoThresh !== null) {
-        el.threshSlider.value = el.threshValue.textContent = state.appliedThresh.toFixed(2);
-      }
-      state.pendingRoThresh = null;
-      webGl.lifetime.abort(webGlAbortError());
-      takePendingExternalLoad()?.resolve({ superseded: true });
       teardownWebGl();
     }
     if (event.persisted) return;
-    if (activeGuardOp && isMobile && !ENV.forceWasmParam) {
-      const op = activeGuardOp;
-      activeGuardOp = null;
-      disarmActiveGuardOp(op);
-    }
     pageDisposed = true;
-    if (!pageAbortController.signal.aborted) {
-      pageAbortController.abort(new DOMException('ページの終了に伴い処理を中止しました', 'AbortError'));
-    }
-    takePendingExternalLoad()?.resolve({ superseded: true });
     revokeObjectUrl();
     revokeOrtMjsBlobUrl();
     state.cachedPage = null;
@@ -3501,10 +3365,16 @@
     void Promise.all(releases).then(destroyWebGpuDevice);
   });
   window.addEventListener('pageshow', (event) => {
+    const syncControls = () => {
+      displayThreshold(state.desiredThresh);
+      if (state.currentImage) renderCanvas();
+    };
+    syncControls();
+    window.setTimeout(syncControls, 0);
     // BFCache からの復帰: WebGL は次の推論時に遅延再初期化します。
-    if (event.persisted && !pageDisposed && webGl.suspended) {
-      webGl.lifetime = new AbortController();
-      webGl.suspended = false;
+    if (event.persisted && !pageDisposed && pageLifetime.signal.aborted) {
+      pageLifetime = new AbortController();
+      if (ingressReady && !state.hasError) updateBackendReadout();
       if (!state.currentImage && !state.hasError) {
         state.selectedSampleId = null;
         updateSampleRadioUI();
@@ -3517,13 +3387,20 @@
     if (event.message) reportError('実行時エラー', event.error || event.message);
   });
   window.addEventListener('unhandledrejection', (event) => {
-    if (event.reason?.name === 'AbortError') return;
     reportError('実行時エラー', event.reason);
   });
 
   // 起動時のロック待ちにも通常の入力と同じキューを使い、最後に届いた画像だけを処理します。
   bindFileEvents();
-  window.KuzushijiImageIngress = { isBusy: isImageBusy, loadBlob: loadIngressBlob };
+  buildSampleList();
+  bindEvents();
+  document.getElementById('specReading').textContent =
+    `RoIAlign (3×3)・k-NN (k=${KNN_K}) グラフ構築・文字チェイン復号・列ビーム探索 (beam=${BEAM_WIDTH})`;
+  document.getElementById('specDetection').textContent =
+    `長辺 ${LONG_SIDE}px（モバイルは 1280px）・${PAD_DIVISOR} の倍数パディング・上限 ${DET_MAX_OBJS} 字・NMS IoU ${DET_NMS_IOU}`;
+  showOverlay(el.overlayTitle.textContent, el.overlayDetail.textContent);
+  const startupSignal = imagePageSignal();
+  window.KuzushijiImageIngress = { isBusy: isImageBusy, loadBlob: loadIngressBlob, hasImage: () => Boolean(state.currentImage) };
   const ENV = await detectRuntimeEnv();
   if (pageDisposed) return;
   window.__KUZUSHIJI_RUNTIME_ENV__ = Object.freeze({ ...ENV });
@@ -3531,12 +3408,10 @@
   webGl.pinId = ENV.webGlPinnedId;
   webGl.pinTs = ENV.webGlPinnedTs;
   webGl.pinNote = ENV.webGlDisabledReason;
-  buildSampleList();
-  bindEvents();
+  window.__KUZUSHIJI_RUNTIME_STATE__ = currentRuntime;
   ingressReady = true;
-  if (webGl.suspended) return;
+  if (pageLifetime.signal.aborted) return;
+  updateBackendReadout();
   if (pendingExternalLoad) startPendingInput();
-  else if (!state.selectedSampleId) updateBackendReadout();
-  else if (ENV.isMobile) showInitialSample();
-  else selectSample(SAMPLES[0]);
+  else if (!startupSignal.aborted) selectSample(SAMPLES[0], false, startupSignal, !ENV.isMobile);
 })();

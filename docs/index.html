@@ -135,6 +135,10 @@
               ></div>
             </section>
 
+            <div id="imageError" class="input-error" role="alert" hidden>
+              <span id="imageErrorText"></span>
+              <button type="button" class="secondary-btn" id="dismissImageError">閉じる</button>
+            </div>
             <section class="rail-section">
               <h2 class="section-title">手元の画像で試す</h2>
               <div
@@ -213,10 +217,12 @@
             <div class="iiif-status" id="iiifStatus" role="status" aria-live="polite" hidden>
               <span class="iiif-status-dot" aria-hidden="true"></span>
               <span class="iiif-status-text" id="iiifStatusText"></span>
+              <button type="button" class="secondary-btn" id="cancelIiif">取得を中止</button>
             </div>
 
             <div class="iiif-error" id="iiifError" role="alert" hidden>
               <p class="iiif-error-text" id="iiifErrorText"></p>
+              <button type="button" class="secondary-btn" id="dismissIiifError">閉じる</button>
             </div>
 
             <div class="iiif-empty-hint" id="iiifEmptyHint">
@@ -320,7 +326,7 @@
             <div class="slider-row">
               <div class="slider-header">
                 <label for="threshSlider" class="slider-label">スコア閾値</label>
-                <output for="threshSlider" id="threshValue" class="slider-value">0.50</output>
+                <output for="threshSlider" id="threshValue" class="slider-value"></output>
               </div>
               <div class="slider-control" id="sliderControl" style="--slider-ratio: 0.5;">
                 <span class="slider-track-bg" aria-hidden="true">
@@ -328,7 +334,7 @@
                 </span>
                 <input
                   type="range"
-                  id="threshSlider"
+                  id="threshSlider" autocomplete="off"
                   min="0.10"
                   max="0.90"
                   step="0.01"
@@ -336,9 +342,7 @@
                 />
               </div>
               <div class="slider-ticks" aria-hidden="true">
-                <span>0.10</span>
-                <span>0.50（推奨）</span>
-                <span>0.90</span>
+                <span></span><span></span><span></span>
               </div>
             </div>
 
@@ -364,7 +368,7 @@
 
           <section class="rail-section rail-section--status">
             <h2 class="section-title">実行環境</h2>
-            <p class="backend-note" id="backendNote">モデルを初期化しています...</p>
+            <p class="backend-note" id="backendNote">実行環境を確認しています…</p>
             <button type="button" class="secondary-btn backend-retry-btn" id="webgpuRetryBtn" hidden>WebGPU を再試行</button>
             <button type="button" class="secondary-btn backend-retry-btn" id="webglRetryBtn" hidden>WebGL を再試行</button>
           </section>
@@ -408,22 +412,29 @@
 
       <div class="stage-viewport" id="stageViewport">
         <div class="canvas-wrap" id="canvasWrap">
-          <canvas id="resultCanvas"></canvas>
+          <canvas id="resultCanvas" tabindex="0" aria-label="検出結果。矢印キーで文字の詳細を表示" aria-describedby="hoverInfo"></canvas>
         </div>
 
         <div class="stage-overlay" id="stageOverlay" aria-live="polite">
           <div class="overlay-panel">
-            <p class="overlay-title" id="overlayTitle">モデルを読み込んでいます</p>
-            <p class="overlay-detail" id="overlayDetail">初回のみ約 69 MB（検出 + 読み順 GNN）のモデルデータを取得します</p>
+            <p class="overlay-title" id="overlayTitle">実行環境を確認しています</p>
+            <p class="overlay-detail" id="overlayDetail">初回推論時にモデルを取得します（方式ごとに約 69 MB、実行環境や方式切替時の追加取得を除く）。</p>
+            <p id="waitingInput" class="overlay-detail" hidden></p>
+            <button type="button" id="cancelImage" class="secondary-btn" hidden>画像の読み込みを中止</button>
             <div class="progress-track" id="progressTrack">
               <div class="progress-fill" id="progressFill"></div>
+            </div>
+            <div id="recovery" hidden>
+              <button id="showPreviousResult" type="button" class="secondary-btn" hidden>前回の結果を見る</button>
+              <p class="overlay-detail">処理が進まない場合は再読み込みしてください。画像は再選択が必要です。</p>
+              <button id="reloadPage" type="button" class="secondary-btn">ページを再読み込み</button>
             </div>
           </div>
         </div>
       </div>
 
       <div class="stage-subbar">
-        <span class="hover-info" id="hoverInfo">ボックスにカーソルを合わせると読み順・列番号・スコアを表示します</span>
+        <span class="hover-info" id="hoverInfo" aria-live="polite">ボックスにカーソルを合わせると読み順・列番号・スコアを表示します</span>
         <span class="timing-breakdown" id="timingBreakdown"></span>
       </div>
     </section>
@@ -443,6 +454,7 @@
           閉じる
         </button>
       </div>
+      <p>元モデルの未見テスト645頁での評価です。表示中の画像や TensorFlow.js 版の精度を示す値ではありません。</p>
       <div class="spec-kpi-grid" aria-label="未見テスト評価指標">
         <div class="spec-kpi">
           <span class="spec-kpi-label">検出 F1</span>
@@ -476,11 +488,11 @@
         </div>
         <div class="spec-row">
           <dt>JS 処理（端末内）</dt>
-          <dd>RoIAlign (3×3)・k-NN (k=12) グラフ構築・文字チェイン復号・列ビーム探索 (beam=8)</dd>
+          <dd id="specReading"></dd>
         </div>
         <div class="spec-row">
           <dt>前処理・後処理</dt>
-          <dd>長辺 1536px（モバイルは 1280px）・32 の倍数パディング・上限 1280 字・NMS IoU 0.45</dd>
+          <dd id="specDetection"></dd>
         </div>
       </dl>
     </div>

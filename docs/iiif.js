@@ -10,6 +10,8 @@
     E4: '直接取得に失敗しました（CORS 制限または通信エラー）。本デモはプロキシを使わずブラウザから直接取得するため、配信元サーバーが CORS（Access-Control-Allow-Origin）を許可していない資料は読み込めません。',
     E6: '未対応のデータ形式です。閲覧ページの HTML ではなく、IIIF マニフェスト（v2 / v3）・info.json・画像直リンクの URL を指定してください。',
     E7: 'このマニフェストには表示可能なページ画像が含まれていません。',
+    E8: '資料の取得がタイムアウトしました。通信状態を確認して再度お試しください。',
+    E9: '画像の寸法が不明で、配信元のサイズ制限を満たす要求を作れません。',
   };
 
   class IIIFError extends Error {
@@ -31,6 +33,7 @@
   const loadBtn = byId('iiifLoadBtn');
   const status = byId('iiifStatus');
   const statusText = byId('iiifStatusText');
+  const cancelBtn = byId('cancelIiif');
   const errorBox = byId('iiifError');
   const errorText = byId('iiifErrorText');
   const emptyHint = byId('iiifEmptyHint');
@@ -46,9 +49,13 @@
 
   let manifest = null;
   let pageIndex = 0;
+  /** @type {number | null} 表示画像が開いている資料に属するときだけ設定する。 */
+  let displayedIndex = null;
   let canvasButtons = [];
   let currentButton = null;
   let requestId = 0;
+  /** @typedef {{id:number, controller:AbortController, signal:AbortSignal, page?:number}} ImageRequest */
+  /** @type {ImageRequest | null} */
   let activeRequest = null;
 
   const asList = (value) => Array.isArray(value) ? value : value == null ? [] : [value];
@@ -123,31 +130,65 @@
     if (signal.aborted) throw signal.reason ?? new DOMException('取得を中止しました', 'AbortError');
   }
 
+  /** @param {URL} url @param {AbortSignal} signal @param {string} accept */
   async function fetchResponse(url, signal, accept = ACCEPT) {
     checkAbort(signal);
     checkProtocol(url);
-    try {
-      const res = await fetch(url, { mode: 'cors', credentials: 'omit', headers: { Accept: accept }, signal, referrerPolicy: 'no-referrer' });
+    const controller = new AbortController();
+    const cancel = () => controller.abort(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+    /** @type {number} */
+    let timer;
+    let timedOut = false;
+    const touch = () => {
+      checkAbort(controller.signal);
+      clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 45000);
+    };
+    const transfer = async () => {
+      touch();
+      const res = await fetch(url, { mode: 'cors', credentials: 'omit', headers: { Accept: accept }, signal: controller.signal, referrerPolicy: 'no-referrer' });
+      touch();
       if (!res.ok) throw new IIIFError('E5', res.status);
-      return res;
+      const type = (res.headers.get('Content-Type') || '').toLowerCase();
+      const reader = res.body?.getReader();
+      /** @type {Uint8Array[]} */
+      const chunks = [];
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          touch();
+          if (done) break;
+          chunks.push(value);
+        }
+      }
+      return { type, url: new URL(res.url || url), blob: new Blob(chunks, { type }) };
+    };
+    try {
+      const aborted = new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true }));
+      return await Promise.race([transfer(), aborted]);
     } catch (err) {
       checkAbort(signal);
+      if (timedOut) throw new IIIFError('E8');
+      checkAbort(controller.signal);
+      controller.abort();
       if (err instanceof TypeError) throw new IIIFError('E4');
       throw err;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
     }
   }
 
-  function contentType(res) {
-    return (res.headers.get('Content-Type') || '').toLowerCase();
-  }
-
   async function readResource(url, signal) {
-    const res = await fetchResponse(url, signal);
-    const responseUrl = new URL(res.url || url);
-    const type = contentType(res);
-    if (type.startsWith('image/')) return { blob: await res.blob(), url: responseUrl };
+    const { blob, type, url: responseUrl } = await fetchResponse(url, signal);
+    if (type.startsWith('image/')) return { blob, url: responseUrl };
     if (type.includes('text/html')) return { html: true, url: responseUrl };
-    const text = await res.text();
+    const text = await blob.text();
+    checkAbort(signal);
     if (text.trimStart().startsWith('<')) return { html: true, url: responseUrl };
     if (type.includes('json') || text.trimStart().startsWith('{')) {
       try {
@@ -183,15 +224,16 @@
       originalError = new IIIFError('E6');
     } catch (err) {
       checkAbort(signal);
-      if (err?.code === 'E3') throw err;
+      if (err?.code === 'E3' || err?.code === 'E8') throw err;
       originalError = err;
     }
     if (alreadyInfo) throw originalError;
     try {
       const resource = await readResource(servicePath(serviceUrl(url), 'info.json'), signal);
       if (isImageInfo(resource.data)) return resource;
-    } catch {
+    } catch (err) {
       checkAbort(signal);
+      if (err?.code === 'E8') throw err;
     }
     throw originalError;
   }
@@ -419,9 +461,12 @@
     // Only use confined !w,h when Level 2 / sizeByConfinedWh guarantees bounded output.
     if (!width || !height) {
       if (canSizeByConfinedWh && Number.isFinite(maxOutW) && Number.isFinite(maxOutH)) {
-        addCandidate(`!${Math.floor(maxOutW)},${Math.floor(maxOutH)}`, 'resized');
+        const scale = Math.min(1, Math.sqrt(maxArea / (maxOutW * maxOutH)));
+        const w = Math.max(1, Math.floor(Math.min(maxArea, maxOutW * scale)));
+        const h = Math.max(1, Math.floor(Math.min(maxArea / w, maxOutH * scale)));
+        if (fitsBounds(w, h)) addCandidate(`!${w},${h}`, 'resized');
       }
-      if (!candidates.length) throw new IIIFError('E6');
+      if (!candidates.length) throw new IIIFError('E9');
       return { candidates };
     }
 
@@ -481,10 +526,9 @@
   }
 
   async function fetchImage(url, signal) {
-    const res = await fetchResponse(url, signal, 'image/*');
-    const type = contentType(res);
+    const { blob, type } = await fetchResponse(url, signal, 'image/*');
     if (type && !type.startsWith('image/') && !type.startsWith('application/octet-stream')) throw new IIIFError('E6');
-    return res.blob();
+    return blob;
   }
 
   async function loadServiceImage(canvas, signal, resource = null) {
@@ -502,6 +546,7 @@
         resource = info;
       } catch (err) {
         checkAbort(signal);
+        if (err?.code === 'E8') throw err;
         infoErr = err;
       }
     }
@@ -518,6 +563,7 @@
         return { blob, method: candidate.mode, size: candidate.size };
       } catch (err) {
         checkAbort(signal);
+        if (err?.code === 'E8') throw err;
         lastError = err;
       }
     }
@@ -550,6 +596,7 @@
     const message = err instanceof IIIFError ? err.message : ERRORS.E4;
     const isPageError = failedPageIndex !== undefined;
     errorText.textContent = isPageError ? `第 ${failedPageIndex + 1} 頁の画像取得に失敗しました。${message}` : message;
+    if (window.KuzushijiImageIngress.hasImage?.()) errorText.textContent += ' 前の画像を維持しています。';
     if (!isPageError) {
       input.setAttribute('aria-invalid', 'true');
       input.setAttribute('aria-errormessage', 'iiifError');
@@ -558,35 +605,66 @@
   }
 
   function setStatus(text = '') {
+    cancelBtn.hidden = !text;
     form.setAttribute('aria-busy', String(Boolean(text)));
     loadBtn.disabled = Boolean(text);
     statusText.textContent = text;
     status.hidden = !text;
   }
 
-  function cancelRequest() {
+  function restorePager() {
+    if (!manifest) return;
+    pageIndex = displayedIndex ?? 0;
+    updatePager();
+    if (currentButton) scrollCanvasButtonIntoList(currentButton);
+  }
+
+  function cancelRequest(restore = true) {
     activeRequest?.controller.abort();
     activeRequest = null;
+    if (restore) restorePager();
     setStatus();
   }
 
-  window.addEventListener('pagehide', cancelRequest);
+  window.addEventListener('pagehide', () => cancelRequest());
+  window.addEventListener('pageshow', () => {
+    const sync = () => {
+      syncUrlField();
+      if (manifest) updatePager();
+    };
+    sync();
+    window.setTimeout(sync, 0);
+  });
+  window.addEventListener('kuzushiji:localrequest', () => cancelRequest());
+  cancelBtn.addEventListener('click', () => {
+    cancelRequest();
+    input.focus();
+  });
+  byId('dismissIiifError').addEventListener('click', () => {
+    clearError();
+    input.focus();
+  });
 
   function isCurrent(request) {
     return activeRequest?.id === request.id && !request.signal.aborted;
   }
 
+  /** @param {string} text @param {(request: ImageRequest) => Promise<void>} task */
   async function withRequest(text, task) {
-    cancelRequest();
+    cancelRequest(false);
     clearError();
     const controller = new AbortController();
-    const request = { id: ++requestId, controller, signal: controller.signal, page: undefined };
+    /** @type {ImageRequest} */
+    const request = { id: ++requestId, controller, signal: controller.signal };
     activeRequest = request;
     setStatus(text);
     try {
       await task(request);
     } catch (err) {
-      if (isCurrent(request)) showError(err, request.page);
+      if (isCurrent(request)) {
+        restorePager();
+        showError(err, request.page);
+      }
     } finally {
       if (isCurrent(request)) {
         activeRequest = null;
@@ -650,7 +728,7 @@
     currentButton?.removeAttribute('aria-current');
     currentButton = canvasButtons[index] || null;
     currentButton?.setAttribute('aria-current', 'true');
-    if (index !== undefined && canvasButtons[index]) {
+    if (!canvasList.contains(document.activeElement) && canvasButtons[index]) {
       syncRovingTabIndex(index);
     }
   }
@@ -666,6 +744,7 @@
 
   function setManifest(next) {
     manifest = next;
+    displayedIndex = null;
     markCurrent();
     rail.dataset.iiifManifest = next ? 'open' : 'closed';
     panel.hidden = !next;
@@ -687,7 +766,12 @@
     if (!isCurrent(request)) return false;
     setStatus(window.KuzushijiImageIngress.isBusy() ? '先行する処理の完了を待っています…' : '画像を読み込んでいます…');
     const result = await window.KuzushijiImageIngress.loadBlob(blob, { kind: 'iiif', ...meta, signal: request.signal });
-    if (isCurrent(request) && result?.failed) throw new IIIFError('E6');
+    if (isCurrent(request) && result?.superseded) restorePager();
+    if (isCurrent(request) && result?.failed) {
+      const error = new IIIFError('E6');
+      if (result.message) error.message = `${meta.title}：${result.message}`;
+      throw error;
+    }
   }
 
   async function loadPage(index, request) {
@@ -715,13 +799,16 @@
 
   function selectPage(index, moveFocus = false) {
     if (!manifest) return;
-    pageIndex = Math.min(manifest.canvases.length - 1, Math.max(0, index));
-    updatePager();
-    syncRovingTabIndex(pageIndex);
-    const btn = canvasButtons[pageIndex];
-    if (moveFocus) btn.focus({ preventScroll: true });
-    scrollCanvasButtonIntoList(btn);
-    return withRequest(`第 ${pageIndex + 1} 頁の画像を取得中…`, (request) => loadPage(pageIndex, request));
+    const target = Math.min(manifest.canvases.length - 1, Math.max(0, index));
+    return withRequest(`第 ${target + 1} 頁の画像を取得中…`, (request) => {
+      pageIndex = target;
+      updatePager();
+      syncRovingTabIndex(target);
+      const btn = canvasButtons[target];
+      if (moveFocus) btn.focus({ preventScroll: true });
+      scrollCanvasButtonIntoList(btn);
+      return loadPage(target, request);
+    });
   }
 
   function urlName(url) {
@@ -739,7 +826,6 @@
       const resource = await resolveResource(url, request.signal);
       if (!isCurrent(request)) return;
       if (resource.blob) {
-        setManifest(null);
         await applyImage(resource.blob, {
           title: urlName(resource.url), source: `画像 URL 直接取得（${resource.url.host}）`,
         }, request);
@@ -753,7 +839,6 @@
         return;
       }
       if (!isImageInfo(resource.data)) throw new IIIFError('E6');
-      setManifest(null);
       setStatus(`画像を最適化取得中（長辺 ${TARGET_LONG_EDGE}px）…`);
       const serviceId = serviceUrl(embeddedUrl(identifier(resource.data), resource.url) || resource.url);
       const result = await loadServiceImage({ serviceId }, request.signal, resource);
@@ -789,7 +874,7 @@
     });
   }
   closeBtn.addEventListener('click', () => {
-    cancelRequest();
+    cancelRequest(false);
     clearError();
     setManifest(null);
     input.focus();
@@ -838,13 +923,17 @@
   window.addEventListener('kuzushiji:sourcechange', (event) => {
     if (event.detail.kind === 'iiif') {
       if (activeRequest) {
-        if (activeRequest.page !== undefined) markCurrent(activeRequest.page);
-        setStatus('文字検出・読み順推定を実行中…');
+        if (activeRequest.page !== undefined) {
+          displayedIndex = activeRequest.page;
+          markCurrent(activeRequest.page);
+        } else setManifest(null);
+        setStatus('文字検出・読み順推定を実行中…（URL を消しても推論は続きます）');
+        cancelBtn.hidden = true;
       }
       return;
     }
-    cancelRequest();
-    clearError();
+    if (!activeRequest) clearError();
+    displayedIndex = null;
     markCurrent();
   });
   if (typeof ResizeObserver === 'function') {

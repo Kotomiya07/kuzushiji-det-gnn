@@ -79,23 +79,6 @@
   bindTabKeys(sourceTabs, 'sourceTab', activateSourceTab);
   window.KuzushijiUI = { activateDockTab: activateTab, activateSourceTab };
 
-  // Custom studio range slider fill sync (compositor-only transform: scaleX)
-  const threshSlider = document.getElementById('threshSlider');
-  const sliderControl = document.getElementById('sliderControl');
-  function syncSliderFill() {
-    if (!threshSlider || !sliderControl) return;
-    const min = parseFloat(threshSlider.min) || 0.1;
-    const max = parseFloat(threshSlider.max) || 0.9;
-    const val = parseFloat(threshSlider.value);
-    const ratio = Math.max(0, Math.min(1, (val - min) / (max - min)));
-    sliderControl.style.setProperty('--slider-ratio', ratio.toFixed(4));
-  }
-  if (threshSlider && sliderControl) {
-    syncSliderFill();
-    threshSlider.addEventListener('input', syncSliderFill);
-    threshSlider.addEventListener('change', syncSliderFill);
-  }
-
   // Model specification native modal dialog
   const specDialog = document.getElementById('specDialog');
   const specOpenBtn = document.getElementById('specOpenBtn');

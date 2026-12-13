@@ -2508,3 +2508,51 @@ input[type="range"]::-moz-range-thumb {
     animation-duration: 0.01ms !important;
   }
 }
+
+.input-error {
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+  border-left: 3px solid currentColor;
+  padding-left: var(--s-2);
+}
+
+.stage-subbar {
+  overflow: auto;
+}
+
+.timing-breakdown {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 58%;
+  overflow: auto;
+}
+
+/* Keep the original dock sizes where the manuscript has room. */
+@media (min-height: 541px) and (max-width: 1023px) {
+  .stage-viewport { min-height: 144px; }
+  .stage-toolbar { overflow: auto; }
+  .stage-metric dd { white-space: normal; overflow-wrap: anywhere; }
+}
+
+@media (min-height: 541px) and (min-width: 640px) and (max-width: 1023px) {
+  .control-rail { max-height: min(348px, 44dvh); }
+}
+
+@media (min-height: 541px) and (max-width: 639px) {
+  .dock-body { max-height: max(110px, calc(100dvh - 445px)); }
+  .stage-metrics { grid-template-columns: 1.3fr 1fr 1.1fr 1fr; }
+  .stage-toolbar { max-height: 26dvh; }
+  .stage-subbar { max-height: 11dvh; justify-content: flex-start; }
+  .hover-info, .timing-breakdown { flex: none; max-width: 100%; }
+}
+
+/* 短い画面で左右配置になるときも件数と実行先を最後まで読めるようにする。 */
+@media (max-width: 639px) and (max-height: 540px) {
+  .stage-metrics {
+    min-width: 0;
+    grid-template-columns: repeat(4, minmax(max-content, 1fr));
+    overflow-x: auto;
+  }
+  .stage-metric dd { overflow: visible; }
+}
