@@ -1948,6 +1948,15 @@ input[type="range"]::-moz-range-thumb {
     background: transparent;
     border: none;
     border-radius: 0;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  /* 長い実行先表示（固定・WebGL/WASM 混在）が横にはみ出さないよう省略します。詳細は #backendNote に表示します。 */
+  .status-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .workspace {

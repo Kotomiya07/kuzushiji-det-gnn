@@ -7,7 +7,7 @@
   <title>くずし字文字検出・読み順推定デモ | kuzushiji-det-gnn v0.1.0</title>
   <meta
     name="description"
-    content="kuzushiji-det-gnn v0.1.0 の文字検出および 2 階層 GNN 読み順推定を ONNX Runtime Web（WebGPU / WASM）でブラウザ内推論する静的デモページ。"
+    content="kuzushiji-det-gnn v0.1.0 の文字検出および 2 階層 GNN 読み順推定をブラウザ内で推論する静的デモページ。デスクトップは ONNX Runtime Web（WebGPU / WASM）、モバイルは TensorFlow.js（WebGL 2）で実行し、利用できない場合は WASM に切り替えます。"
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -366,6 +366,7 @@
             <h2 class="section-title">実行環境</h2>
             <p class="backend-note" id="backendNote">モデルを初期化しています...</p>
             <button type="button" class="secondary-btn backend-retry-btn" id="webgpuRetryBtn" hidden>WebGPU を再試行</button>
+            <button type="button" class="secondary-btn backend-retry-btn" id="webglRetryBtn" hidden>WebGL を再試行</button>
           </section>
         </div>
       </div>
@@ -412,7 +413,7 @@
 
         <div class="stage-overlay" id="stageOverlay" aria-live="polite">
           <div class="overlay-panel">
-            <p class="overlay-title" id="overlayTitle">ONNX モデルを読み込んでいます</p>
+            <p class="overlay-title" id="overlayTitle">モデルを読み込んでいます</p>
             <p class="overlay-detail" id="overlayDetail">初回のみ約 69 MB（検出 + 読み順 GNN）のモデルデータを取得します</p>
             <div class="progress-track" id="progressTrack">
               <div class="progress-fill" id="progressFill"></div>
@@ -463,11 +464,15 @@
       <dl class="spec-list">
         <div class="spec-row">
           <dt>検出部（Stage 1）</dt>
-          <dd>ConvNeXt-Small + FPN P2 + CenterNet（重み INT8 / 54.1 MB）</dd>
+          <dd>ConvNeXt-Small + FPN P2 + CenterNet（重み INT8 / ONNX 54.1 MB・TF.js 54.2 MB）</dd>
         </div>
         <div class="spec-row">
           <dt>読み順部（Stage 2 &amp; 3）</dt>
-          <dd>文字 GATv2（3 層 4 head / 8.9 MB）＋列 Graph Transformer（2 層 4 head / 6.1 MB、FP32）</dd>
+          <dd>文字 GATv2（3 層 4 head / ONNX 8.9 MB・TF.js 9.0 MB）＋列 Graph Transformer（2 層 4 head / ONNX 6.1 MB・TF.js 6.2 MB、FP32）</dd>
+        </div>
+        <div class="spec-row">
+          <dt>実行環境</dt>
+          <dd>デスクトップ: ONNX Runtime Web（WebGPU、不可なら WASM）／モバイル: TensorFlow.js 4.22.0（WebGL 2・FP32 演算、不可・異常時は ONNX Runtime Web の WASM）</dd>
         </div>
         <div class="spec-row">
           <dt>JS 処理（端末内）</dt>

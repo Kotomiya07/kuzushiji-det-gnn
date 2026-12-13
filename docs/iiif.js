@@ -118,14 +118,20 @@
     return url;
   }
 
+  /** @param {AbortSignal} signal */
+  function checkAbort(signal) {
+    if (signal.aborted) throw signal.reason ?? new DOMException('取得を中止しました', 'AbortError');
+  }
+
   async function fetchResponse(url, signal, accept = ACCEPT) {
+    checkAbort(signal);
     checkProtocol(url);
     try {
       const res = await fetch(url, { mode: 'cors', credentials: 'omit', headers: { Accept: accept }, signal, referrerPolicy: 'no-referrer' });
       if (!res.ok) throw new IIIFError('E5', res.status);
       return res;
     } catch (err) {
-      signal.throwIfAborted();
+      checkAbort(signal);
       if (err instanceof TypeError) throw new IIIFError('E4');
       throw err;
     }
@@ -176,7 +182,7 @@
       if (resource.data && (isManifestData(resource.data) || isImageInfo(resource.data))) return resource;
       originalError = new IIIFError('E6');
     } catch (err) {
-      signal.throwIfAborted();
+      checkAbort(signal);
       if (err?.code === 'E3') throw err;
       originalError = err;
     }
@@ -185,7 +191,7 @@
       const resource = await readResource(servicePath(serviceUrl(url), 'info.json'), signal);
       if (isImageInfo(resource.data)) return resource;
     } catch {
-      signal.throwIfAborted();
+      checkAbort(signal);
     }
     throw originalError;
   }
@@ -495,7 +501,7 @@
         if (!isImageInfo(info.data)) throw new IIIFError('E6');
         resource = info;
       } catch (err) {
-        signal.throwIfAborted();
+        checkAbort(signal);
         infoErr = err;
       }
     }
@@ -511,7 +517,7 @@
         const blob = await fetchImage(candidate.url, signal);
         return { blob, method: candidate.mode, size: candidate.size };
       } catch (err) {
-        signal.throwIfAborted();
+        checkAbort(signal);
         lastError = err;
       }
     }
@@ -563,6 +569,8 @@
     activeRequest = null;
     setStatus();
   }
+
+  window.addEventListener('pagehide', cancelRequest);
 
   function isCurrent(request) {
     return activeRequest?.id === request.id && !request.signal.aborted;
