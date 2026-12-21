@@ -2,7 +2,7 @@
  * kuzushiji-det-gnn Browser Character Detection + 2-Tier GNN Reading-Order Demo
  *
  * Pipeline:
- *   Stage 1 (ONNX w8_dq): ConvNeXt-Small + FPN P2 + CenterNet-P2 -> hm_logits, wh, off, feat (P2)
+ *   Stage 1 (ONNX): ConvNeXt-Small + FPN P2 + CenterNet-P2 -> hm_logits, wh, off, feat (P2)
  *   JS Glue:              CenterNet peak decode & NMS (at MIN_SLIDER_THRESH=0.10), exact RoIAlign (3x3),
  *                         immediate P2 release, k-NN (k=12) graph construction
  *   Stage 2 (ONNX FP32):  roi_extractor.proj + 3-layer 4-head Char GATv2 -> char_h, next_logits
@@ -11,8 +11,8 @@
  *   JS Glue:              BigInt beam search (beam_width=8) -> full page reading order
  *
  * デスクトップは ONNX Runtime Web の WebGPU を優先し、失敗時は WASM（CPU）へ退避します。
- * モバイル環境（iOS / iPadOS / Android）では WebGPU を一切試みず、初回推論時にだけ TensorFlow.js 4.22.0 の
- * WebGL 2 バックエンドで 3 モデルを実行します。WebGL を使えない・失敗した段は ONNX Runtime Web の WASM へ退避します。
+ * iOS / iPadOS は FP16 3 分割 Stage 1 と WGSL RoIAlign を WebGPU で試行し、Stage 2/3 は WASM で実行します。
+ * Android は従来どおり初回推論時にだけ TensorFlow.js 4.22.0 の WebGL 2 バックエンドを試行します。
  * WebGL の危険操作は WebGPU とは別名前空間の永続クラッシュ検知記録（localStorage）で保護します。
  * Graceful degradation: if reading-order sessions fail, detection-only boxes remain fully functional.
  */
@@ -21,10 +21,29 @@
 
   const MODEL_URLS = {
     det: './model/kuzushiji_det_w8_dq.onnx',
+    detEnc1: './model/kuzushiji_det_enc1_fp16.onnx',
+    detEnc2: './model/kuzushiji_det_enc2_fp16.onnx',
+    detHead: './model/kuzushiji_det_fpn_head_fp16.onnx',
     charGnn: './model/kuzushiji_char_gnn.onnx',
     colTf: './model/kuzushiji_col_tf.onnx',
   };
-  const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+  const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.32.0-dev.20261110-53934832d/dist/';
+  const ORT_SHA256 = {
+    'ort.webgpu.min.js': 'qYcXq6EHNkuHhi763YlT22z+sryman6EWR6GuOykqoA=',
+    'ort.wasm.min.js': 'u7GNxfApPb+AHnKwVsy3QaHfK1P8C5uwUGhPgX4Bs0s=',
+    'ort-wasm-simd-threaded.asyncify.mjs': 'hFNGbC3qmOPJbAXt748jczYtYFEc+U5P/yuII/jOZe8=',
+    'ort-wasm-simd-threaded.asyncify.wasm': 'StplHzzfh/7pC7m98zkguSAQ/1PwhtDa2MII2au8WLg=',
+    'ort-wasm-simd-threaded.mjs': 'o54XulwMMl8gvsC4NU5n3GDNcV3UC0scZsUIJO46Bvg=',
+    'ort-wasm-simd-threaded.wasm': 'nEk6mwF5dPEG4x4f7LF4fBFo/gcPZzzsE814Pw8O1To=',
+  };
+  const MODEL_SHA256 = {
+    [MODEL_URLS.det]: '405fe643f895888f08f0576b883d005a65152600b1753f7b4e1c9d9ea3bda4ac',
+    [MODEL_URLS.detEnc1]: '1ff13d112ae966fc2c895c41a2aba42dbd5aed1a308f05698d0ac9f95f5c5ab7',
+    [MODEL_URLS.detEnc2]: '0ec61bb7f434b2064e2eede00ec64630b62755d61f60e6af5dc6dc132877fb7c',
+    [MODEL_URLS.detHead]: '20abe6d506fb1194f1aec11b30aaf4f28dbd0dad385ceb73a669c1ebb636901a',
+    [MODEL_URLS.charGnn]: '3dbe3990f8352cbd6ebe28624f203a68573980542afb04599b24a5d7fe743f7c',
+    [MODEL_URLS.colTf]: '901f0efb850fdf7e1833bb0f810056d0c4f91cdb4016ff8f970648cb3de96771',
+  };
 
   // Exact training/inference constants from kuzushiji_det_gnn
   const LONG_SIDE = 1536;
@@ -76,8 +95,18 @@
   const WEBGL_OTHER_TAB_REASON = '別タブで WebGL を実行中のため、このタブでは一時的に WASM で実行します';
   const WEBGL_CONTEXT_LOST_REASON = 'WebGL コンテキストを喪失したため、以後は WASM（CPU）で実行します';
   const URL_FORCED_WASM_REASON = 'URL の指定により WASM（CPU）で実行します';
-  const IOS_WASM_REASON = 'iOS・iPadOS では標準で WASM（CPU）を使用します';
+  const IOS_WASM_REASON = 'iOS・iPadOS の WebGPU 未対応または安全フォールバックで WASM（CPU）を使用します';
   const MOBILE_WEBGL_NOTE = 'WebGL 2（TensorFlow.js）で実行します。WebGL を利用できない場合は WASM（CPU）へ自動で切り替えます。';
+  const IOS_WEBGPU_PIN_KEY = 'kuzushiji_ios_webgpu_pin_v1';
+  const IOS_WEBGPU_INFLIGHT_KEY = 'kuzushiji_ios_webgpu_inflight_v1';
+  const IOS_WEBGPU_DONE_KEY = 'kuzushiji_ios_webgpu_done_v1';
+  const IOS_WEBGPU_LOCK_NAME = 'kuzushiji_ios_webgpu_lock_v1';
+  const IOS_WEBGPU_PINNED_NOTE = '前回の iOS WebGPU 処理が中断されたため、安全な WASM モードで動作しています';
+  const IOS_WEBGPU_OTHER_TAB_REASON = '別タブで iOS WebGPU を実行中のため、このタブでは一時的に WASM で実行します';
+  const IOS_WEBGPU_LOCK_UNAVAILABLE_REASON = 'このブラウザーではタブ間の排他を確認できないため WASM で実行します';
+  const IOS_WEBGPU_MIN_BUFFER_BYTES = 128 * 1024 * 1024;
+  const IOS_WEBGPU_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
+  const IOS_WEBGPU_MAX_ROIS = 1280;
   /** @typedef {'det' | 'charGnn' | 'colTf'} Stage */
   /** @typedef {'localStorage' | 'sessionStorage'} GuardStorageName */
   /** @typedef {{status: 'inflight' | 'ok' | 'pinned_wasm' | 'cleared', stage?: Stage | 'probe' | 'backend', tabId?: string, opId?: string, pinId?: string, ts?: number, prevOk?: boolean, reason?: string}} GuardRecord */
@@ -124,23 +153,110 @@
     backendFactory: null,
   };
 
+  const iosWebGpu = {
+    pinned: false,
+    pinReason: '',
+    /** @type {GPUDevice | null} */
+    device: null,
+    /** @type {{enc1: object | null, enc2: object | null, head: object | null}} */
+    sessions: { enc1: null, enc2: null, head: null },
+    /** @type {Promise<void> | null} */
+    lockPromise: null,
+    /** @type {Promise<unknown> | null} */
+    lostPromise: null,
+    roiPipeline: null,
+    lockReason: '',
+  };
+
   function makeUniqueId() {
     return crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  }
+
+  function inspectIosWebGpuGuard() {
+    try {
+      const pin = localStorage.getItem(IOS_WEBGPU_PIN_KEY);
+      const inflight = localStorage.getItem(IOS_WEBGPU_INFLIGHT_KEY);
+      if (inflight) {
+        localStorage.setItem(IOS_WEBGPU_PIN_KEY, 'wasm');
+        return { pinned: true, reason: IOS_WEBGPU_PINNED_NOTE, inflight: true };
+      }
+      if (pin === 'wasm') return { pinned: true, reason: IOS_WEBGPU_PINNED_NOTE, inflight: false };
+      if (navigator.locks) return { pinned: false, reason: '', inflight: false };
+      return { pinned: false, reason: IOS_WEBGPU_LOCK_UNAVAILABLE_REASON, inflight: false };
+    } catch {
+      return { pinned: true, reason: IOS_WEBGPU_PINNED_NOTE, inflight: false };
+    }
+  }
+
+  function writeIosWebGpuInflight(stage) {
+    const record = JSON.stringify({ ts: Date.now(), stage });
+    localStorage.setItem(IOS_WEBGPU_INFLIGHT_KEY, record);
+    sessionStorage.setItem(IOS_WEBGPU_INFLIGHT_KEY, record);
+  }
+
+  function clearIosWebGpuInflight() {
+    localStorage.removeItem(IOS_WEBGPU_INFLIGHT_KEY);
+    sessionStorage.removeItem(IOS_WEBGPU_INFLIGHT_KEY);
+  }
+
+  function pinIosWebGpuWasm(reason) {
+    try {
+      localStorage.setItem(IOS_WEBGPU_PIN_KEY, 'wasm');
+      localStorage.setItem(IOS_WEBGPU_DONE_KEY, JSON.stringify({ ts: Date.now(), reason }));
+      clearIosWebGpuInflight();
+    } catch {
+      // 永続化不能時も現在のページだけは WASM へ切り替える。
+    }
+    iosWebGpu.pinned = true;
+    iosWebGpu.pinReason = reason || IOS_WEBGPU_PINNED_NOTE;
+    if (el?.webgpuRetryBtn) el.webgpuRetryBtn.hidden = false;
+  }
+
+  function isAbortError(error) {
+    return error?.name === 'AbortError' || error?.code === 20 ||
+      /abort|中止|ページ.*離れ/i.test(errorMessage(error));
+  }
+
+  function isDownloadError(error) {
+    return error?.name === 'DownloadError' || error?.downloadError === true ||
+      /HTTP \d+|fetch|(?:モデル|model).*(?:取得|download|読み込み).*(?:失敗|エラー|error|タイムアウト)|(?:通信|ネットワーク).*(?:失敗|エラー|タイムアウト)|SHA-256 検証/i.test(errorMessage(error));
+  }
+
+  function retryIosWebGpuFromPin() {
+    try {
+      localStorage.removeItem(IOS_WEBGPU_PIN_KEY);
+      localStorage.removeItem(IOS_WEBGPU_INFLIGHT_KEY);
+      sessionStorage.removeItem(IOS_WEBGPU_INFLIGHT_KEY);
+      localStorage.removeItem(IOS_WEBGPU_DONE_KEY);
+    } catch {
+      el.backendNote.textContent = 'WebGPU 固定を解除できませんでした。ストレージ設定を確認してください。';
+      return;
+    }
+    const url = new URL(window.location.href);
+    url.searchParams.delete('wasm');
+    url.searchParams.delete('webgpu');
+    window.location.replace(url.href);
   }
 
   async function detectRuntimeEnv() {
     const params = new URLSearchParams(window.location.search);
     const forceWasmParam = params.get('webgpu') === '0' || params.get('wasm') === '1' ||
       (isMobile && params.get('webgl') === '0');
-    const iosWasmDefault = isIOS && !forceWasmParam && params.get('webgl') !== '1';
-    // モバイルに WebGPU の候補や旧 WebGPU 保護記録への経路を作らない。
-    const allowWebGpu = !isMobile && !forceWasmParam;
-    const webGpuDisabledReason = forceWasmParam ? URL_FORCED_WASM_REASON :
-      (isMobile ? MOBILE_WEBGPU_DISABLED_REASON : '');
+    const webGlParam = params.get('webgl') === '1';
+    const requestedIosResolution = params.get('ios_res');
+    const iosResolution = isIOS && (requestedIosResolution === '1024' || requestedIosResolution === '1280')
+      ? Number(requestedIosResolution) : 1280;
+    const iosGuard = isIOS && !forceWasmParam && !webGlParam ? inspectIosWebGpuGuard() : {
+      pinned: false, reason: '', inflight: false,
+    };
+    const iosWasmDefault = isIOS && !forceWasmParam && !webGlParam && iosGuard.pinned;
+    const iosWebgpuDefault = isIOS && !forceWasmParam && !webGlParam && !iosGuard.pinned && !iosGuard.reason;
+    const allowWebGpu = !forceWasmParam && (!isMobile || iosWebgpuDefault);
+    const webGpuDisabledReason = forceWasmParam ? URL_FORCED_WASM_REASON : '';
     // 通常の iOS 起動では WebGL 用のロックや保護記録に触れない。明示指定時は全保護を適用する。
-    const webGlGuard = isMobile && !iosWasmDefault
+    const webGlGuard = isMobile && (!isIOS || webGlParam)
       ? await initWebGlGuard(forceWasmParam)
-      : { pinned: false, pinId: '', pinTs: 0, storageBlocked: false, reason: iosWasmDefault ? IOS_WASM_REASON : '' };
+      : { pinned: false, pinId: '', pinTs: 0, storageBlocked: false, reason: '' };
     let wasmNumThreads = 1;
     if (!isIOS && self.crossOriginIsolated) {
       if (!isMobile) wasmNumThreads = Math.min(4, navigator.hardwareConcurrency || 4);
@@ -149,18 +265,22 @@
     return {
       isIOS,
       isMobile,
-      detLongSide: isMobile ? 1280 : LONG_SIDE,
-      maxMobilePixels: MAX_MOBILE_PIXELS,
+      detLongSide: isMobile ? (isIOS ? iosResolution : 1280) : LONG_SIDE,
+      maxMobilePixels: isMobile ? (isIOS ? iosResolution * Math.round(iosResolution * 0.75) : MAX_MOBILE_PIXELS) : MAX_MOBILE_PIXELS,
+      iosResolution,
       allowWebGpu,
       forceWasmParam,
       iosWasmDefault,
+      iosWebgpuDefault,
+      iosWebgpuPinnedWasm: iosGuard.pinned,
+      iosWebgpuPinReason: iosGuard.reason,
       // 以前の診断を読むクライアントのため、無効な旧設定も値だけ残す。
       webGpuPinnedWasm: false,
       webGpuPinnedId: '',
       webGpuPinnedTs: 0,
       webGpuStorageBlocked: false,
       webGpuDisabledReason,
-      allowWebGl: isMobile && !webGlGuard.reason,
+      allowWebGl: isMobile && (!isIOS || webGlParam) && !webGlGuard.reason,
       webGlPinnedWasm: webGlGuard.pinned,
       webGlPinnedId: webGlGuard.pinId,
       webGlPinnedTs: webGlGuard.pinTs,
@@ -627,6 +747,7 @@
     metricBackend: document.getElementById('metricBackend'),
     metricTensor: document.getElementById('metricTensor'),
     backendNote: document.getElementById('backendNote'),
+    webgpuRetryBtn: document.getElementById('webgpuRetryBtn'),
     imageError: document.getElementById('imageError'),
     waitingInput: document.getElementById('waitingInput'),
     recovery: document.getElementById('recovery'),
@@ -689,6 +810,9 @@
     lastRoTiming: null,
     hoveredIndex: -1,
     objectUrl: null,
+    stage1Provider: 'wasm',
+    inputPadShape: null,
+    stageTimingsMs: { enc1: null, enc2: null, fpnHead: null, roiAlign: null, charGnn: null, colTf: null },
   };
 
   function setStatus(mode, text) {
@@ -745,7 +869,7 @@
     el.metricInferMs.textContent = '-';
     el.metricInferMs.title = '';
     el.metricTensor.textContent = '-';
-    el.metricBackend.textContent = webGl.pinned ? 'WASM (固定)' : '-';
+    el.metricBackend.textContent = webGl.pinned || iosWebGpu.pinned ? 'WASM (安全モード)' : '-';
     el.metricBackend.title = '';
     el.timingBreakdown.textContent = '';
     el.timingBreakdown.title = '';
@@ -786,11 +910,12 @@
     const hasWebGpu = providers.includes('webgpu');
     const hasWebGl = providers.includes('webgl');
     const hasGpu = hasWebGpu || hasWebGl;
-    const gpuName = hasWebGl ? 'WebGL' : 'WebGPU';
+    const gpuName = hasWebGl ? 'WebGL' :
+      state.stage1Provider === 'ios-webgpu-fp16-split3' ? 'iOS WebGPU FP16' : 'WebGPU';
     const hasWasm = providers.includes('wasm');
     const allReady = stages.length === STAGES.length && providers.every(Boolean);
-    const pinned = webGl.pinned;
-    const pinnedNote = webGl.pinNote;
+    const pinned = webGl.pinned || iosWebGpu.pinned || ENV.iosWebgpuPinnedWasm;
+    const pinnedNote = iosWebGpu.pinned ? (iosWebGpu.pinReason || IOS_WEBGPU_PINNED_NOTE) : webGl.pinNote;
     const gpuMode = ENV.allowWebGpu ? 'WebGPU 既定' : (canStillUseWebGl() ? (ENV.isIOS ? 'WebGL 指定' : 'WebGL 既定') : '');
     const isCompactLandscape = Boolean(compactLandscapeQuery?.matches);
     const stageSummary = STAGES.map((key) => {
@@ -810,12 +935,13 @@
     const notes = [];
     if (pinned) notes.push(pinnedNote);
     el.webglRetryBtn.hidden = !webGl.pinned;
+    el.webgpuRetryBtn.hidden = !iosWebGpu.pinned && !ENV.iosWebgpuPinnedWasm;
     if (hasGpu) {
       el.metricBackend.textContent = !hasWasm ? gpuName : hasWebGl
         ? (isCompactLandscape ? 'WGL/CPU' : 'WebGL + WASM')
-        : (isCompactLandscape ? 'GPU/CPU' : 'GPU + WASM');
+        : (isCompactLandscape ? 'WebGPU/CPU' : `${gpuName} + WASM`);
     } else {
-      el.metricBackend.textContent = pinned ? 'WASM (固定)' : (hasWasm || !gpuMode ? 'WASM (CPU)' : '-');
+      el.metricBackend.textContent = pinned ? 'WASM (安全モード)' : (hasWasm || !gpuMode ? 'WASM (CPU)' : '-');
     }
     el.metricBackend.title = stageSummary;
     if (hasWebGl && !webGl.ready) {
@@ -828,7 +954,7 @@
       setStatus(gpuMode ? 'loading' : 'wasm', `待機中（${mode}・推論時にモデル読込）`);
       if (!ENV.isMobile) {
         if (ENV.webGpuDisabledReason) notes.push(`${ENV.webGpuDisabledReason}。`);
-      } else if (gpuMode) {
+      } else if (gpuMode && !ENV.isIOS) {
         notes.push(MOBILE_WEBGL_NOTE);
       } else if (!pinned) {
         notes.push(`${webGl.failureReason || ENV.webGlDisabledReason}。`);
@@ -853,8 +979,8 @@
       notes.push(allReady
         ? `検出・読み順推定の全段を ${hasWebGl ? 'WebGL（TensorFlow.js）で' : 'WebGPU で'}実行します。`
         : `初期化済みのモデルは ${gpuName} で実行します。`);
-    } else if (ENV.iosWasmDefault) {
-      setStatus('wasm', 'WASM（CPU・既定）');
+    } else if (ENV.iosWasmDefault || ENV.iosWebgpuPinnedWasm) {
+      setStatus('wasm', 'WASM（安全モード）');
       notes.push(`${IOS_WASM_REASON}。`);
     } else {
       setStatus(
@@ -884,7 +1010,7 @@
       const length = Number(resp.headers.get('content-length'));
       if (!resp.body || !Number.isSafeInteger(length) || length < 1) {
         showOverlay(`${label} を読み込んでいます`, 'モデルデータを展開中...', basePct + spanPct * 0.5);
-        return new Uint8Array(await resp.arrayBuffer());
+        return verifyModelBytes(url, new Uint8Array(await resp.arrayBuffer()));
       }
       let merged = new Uint8Array(length);
       const reader = resp.body.getReader();
@@ -906,11 +1032,27 @@
           showOverlay(`${label} をダウンロードしています`,
             `${(received / 1e6).toFixed(1)} MB / ${(length / 1e6).toFixed(1)} MB (${Math.round(pct)}%)`, pct);
         }
-        return merged.subarray(0, received);
+        return verifyModelBytes(url, merged.subarray(0, received));
       } finally {
         reader.releaseLock();
       }
     });
+  }
+
+  async function verifySha256(bytes, expected, label) {
+    if (!expected || !crypto.subtle) return;
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    const digestBytes = new Uint8Array(digest);
+    const actualHex = Array.from(digestBytes, (value) => value.toString(16).padStart(2, '0')).join('');
+    const actualBase64 = btoa(String.fromCharCode(...digestBytes));
+    if (actualHex !== expected && actualBase64 !== expected) {
+      throw new Error(`${label} の SHA-256 検証に失敗しました（期待値 ${expected} / 実測値 ${actualHex}）`);
+    }
+  }
+
+  async function verifyModelBytes(url, bytes) {
+    await verifySha256(bytes, MODEL_SHA256[url], 'モデル');
+    return bytes;
   }
 
   /** 通信だけに期限を付ける。計算や GPU のロックは完了前に解放しない。
@@ -1030,7 +1172,12 @@
   }
 
   function hasActiveWebGpuSession() {
-    return STAGES.some((key) => state.sessions[key] && state.backends[key] === 'webgpu');
+    return hasIosWebGpuSession() ||
+      STAGES.some((key) => state.sessions[key] && state.backends[key] === 'webgpu');
+  }
+
+  function hasIosWebGpuSession() {
+    return Object.values(iosWebGpu.sessions).some(Boolean);
   }
 
   function maybeDestroyUnusedWebGpuDevice() {
@@ -1055,7 +1202,15 @@
   async function loadOrtScript(bundle) {
     if (ortScriptTimedOut) throw new Error('実行環境を再読み込みし、画像を選び直してください。');
     const script = document.createElement('script');
-    script.src = `${ORT_WASM_CDN}${bundle}`;
+    const scriptBytes = new Uint8Array(await download(
+      `${ORT_WASM_CDN}${bundle}`,
+      'ONNX Runtime Web JavaScript',
+      pageLifetime.signal,
+      (response) => response.arrayBuffer()
+    ));
+    await verifySha256(scriptBytes, ORT_SHA256[bundle], 'ONNX Runtime Web JavaScript');
+    const scriptUrl = URL.createObjectURL(new Blob([scriptBytes], { type: 'text/javascript' }));
+    script.src = scriptUrl;
     let timer;
     const previous = window.ort;
     try {
@@ -1075,6 +1230,7 @@
       clearTimeout(timer);
       script.onload = script.onerror = null;
       script.remove();
+      URL.revokeObjectURL(scriptUrl);
     }
   }
 
@@ -1093,6 +1249,16 @@
         (s) => download(`${base}.wasm`, 'ONNX Runtime WASM 本体', s, (r) => r.arrayBuffer()),
       ]);
       checkAbort(signal);
+      await verifySha256(
+        new TextEncoder().encode(moduleText),
+        ORT_SHA256[`ort-wasm-simd-threaded${variant}.mjs`],
+        'ONNX Runtime モジュール'
+      );
+      await verifySha256(
+        new Uint8Array(binary),
+        ORT_SHA256[`ort-wasm-simd-threaded${variant}.wasm`],
+        'ONNX Runtime WASM 本体'
+      );
       revokeOrtMjsBlobUrl();
       ortMjsBlobUrl = URL.createObjectURL(new Blob([moduleText], { type: 'text/javascript' }));
       config.wasmPaths = { mjs: ortMjsBlobUrl };
@@ -1114,7 +1280,8 @@
 
   // 最初のセッションが作れなかった実行系だけを捨てる。稼働中の他段は維持する。
   function resetUnusedOrt() {
-    if (externalOrt || STAGES.some((key) => state.sessions[key] && !state.sessions[key].isWebGl)) return false;
+    if (externalOrt || hasIosWebGpuSession() ||
+      STAGES.some((key) => state.sessions[key] && !state.sessions[key].isWebGl)) return false;
     releasePreloadedWasmBinary();
     revokeOrtMjsBlobUrl();
     ortRuntime = ortPromise = state.loadedOrtBundle = null;
@@ -1137,8 +1304,17 @@
           if (!adapter) return { available: false, reason: 'GPU アダプタを取得できませんでした' };
 
           const limits = adapter.limits;
-          const desiredBinding = Math.min(limits?.maxStorageBufferBindingSize || 0, MAX_GPU_BUFFER_BYTES);
-          const desiredBuffer = Math.min(limits?.maxBufferSize || 0, MAX_GPU_BUFFER_BYTES);
+          if (ENV.iosWebgpuDefault && !adapter.features?.has('shader-f16')) {
+            return { available: false, reason: '' };
+          }
+          if (ENV.iosWebgpuDefault &&
+            ((limits?.maxStorageBufferBindingSize || 0) < IOS_WEBGPU_MIN_BUFFER_BYTES ||
+             (limits?.maxBufferSize || 0) < IOS_WEBGPU_MIN_BUFFER_BYTES)) {
+            return { available: false, reason: '' };
+          }
+          const iosMaxBuffer = ENV.iosWebgpuDefault ? IOS_WEBGPU_MAX_BUFFER_BYTES : MAX_GPU_BUFFER_BYTES;
+          const desiredBinding = Math.min(limits?.maxStorageBufferBindingSize || 0, iosMaxBuffer);
+          const desiredBuffer = Math.min(limits?.maxBufferSize || 0, iosMaxBuffer);
           const requiredLimits = {
             maxStorageBufferBindingSize: desiredBinding || undefined,
             maxBufferSize: desiredBuffer || undefined,
@@ -1153,7 +1329,11 @@
             checkAbort(signal);
             assertPageActive();
             console.warn('[kuzushiji-demo] WebGPU requiredLimits request failed; retrying default device:', reqErr);
-            device = await adapter.requestDevice();
+            device = await adapter.requestDevice({ requiredFeatures });
+          }
+          if (ENV.iosWebgpuDefault && !device.features?.has('shader-f16')) {
+            device.destroy();
+            return { available: false, reason: '' };
           }
           if (pageDisposed || signal.aborted) {
             device.destroy();
@@ -1186,6 +1366,368 @@
       })();
     }
     return webGpuProbePromise;
+  }
+
+  function makeDeviceLostRejector(device) {
+    let cached = null;
+    return () => {
+      cached ??= device.lost.then((info) => {
+        const reason = info?.reason || 'unknown';
+        const message = info?.message || '';
+        throw new Error(`WebGPU device lost (${reason})${message ? `: ${message}` : ''}`);
+      });
+      return cached;
+    };
+  }
+
+  function raceWithDeviceLost(lostPromiseFactory, workPromise) {
+    return Promise.race([workPromise, lostPromiseFactory()]);
+  }
+
+  function makeIosWebGpuEpConfig(layout) {
+    return [{
+      name: 'webgpu',
+      device: iosWebGpu.device,
+      preferredLayout: layout,
+      storageBufferCacheMode: 'lazyRelease',
+      uniformBufferCacheMode: 'lazyRelease',
+      enableMatmulFp32Accumulation: true,
+    }];
+  }
+
+  function makeIosWebGpuSessionOptions(layout, preferredOutputLocation) {
+    return {
+      executionProviders: makeIosWebGpuEpConfig(layout),
+      preferredOutputLocation,
+      graphOptimizationLevel: 'extended',
+      enableCpuMemArena: false,
+      enableMemPattern: false,
+      extra: {
+        session: {
+          use_ort_model_bytes_directly: '1',
+          use_ort_model_bytes_for_initializers: '1',
+        },
+        optimization: {
+          disable_specified_optimizers: 'ConstantFolding',
+        },
+      },
+    };
+  }
+
+  async function releaseIosWebGpuSessions() {
+    const sessions = Object.values(iosWebGpu.sessions);
+    iosWebGpu.sessions = { enc1: null, enc2: null, head: null };
+    iosWebGpu.roiPipeline = null;
+    iosWebGpu.lockReason = '';
+    await Promise.all(sessions.map((session) => releaseSession(session)));
+    iosWebGpu.device?.destroy?.();
+    iosWebGpu.device = null;
+    if (webGpuDevice) destroyWebGpuDevice();
+  }
+
+  async function ensureIosWebGpuStage1(signal) {
+    if (iosWebGpu.sessions.head) return true;
+    const probe = await probeWebGpuOnce(signal);
+    if (!probe.available || !webGpuDevice) return false;
+    await ensureOrtLoaded('ort.webgpu.min.js', signal);
+    iosWebGpu.device = webGpuDevice;
+    const stageDefinitions = [
+      {
+        key: 'enc1',
+        url: MODEL_URLS.detEnc1,
+        label: '検出エンコーダ 1',
+        layout: 'NHWC',
+        outputLocation: { c2: 'gpu-buffer', c3: 'gpu-buffer', x2: 'gpu-buffer' },
+      },
+      {
+        key: 'enc2',
+        url: MODEL_URLS.detEnc2,
+        label: '検出エンコーダ 2',
+        layout: 'NHWC',
+        outputLocation: { c4: 'gpu-buffer', c5: 'gpu-buffer' },
+      },
+      {
+        key: 'head',
+        url: MODEL_URLS.detHead,
+        label: '検出 FPN・ヘッド',
+        layout: 'NCHW',
+        outputLocation: { hm_logits: 'cpu', wh: 'cpu', off: 'cpu', feat: 'gpu-buffer' },
+      },
+    ];
+    try {
+      for (const definition of stageDefinitions) {
+        // 通信中は安全網を武装しない。モデル取得後の危険区間だけを記録する。
+        let modelBytes = await fetchModelWithProgress(
+          definition.url,
+          definition.label,
+          0,
+          72,
+          signal
+        );
+        try {
+          writeIosWebGpuInflight(definition.key);
+          const session = await ortRuntime.InferenceSession.create(
+            modelBytes,
+            makeIosWebGpuSessionOptions(definition.layout, definition.outputLocation)
+          );
+          iosWebGpu.sessions[definition.key] = session;
+          if (definition.key === 'enc1') releasePreloadedWasmBinary();
+          await raceWithDeviceLost(
+            makeDeviceLostRejector(iosWebGpu.device),
+            iosWebGpu.device.queue.onSubmittedWorkDone()
+          );
+        } finally {
+          modelBytes = null;
+          clearIosWebGpuInflight();
+        }
+      }
+      iosWebGpu.lostPromise = makeDeviceLostRejector(iosWebGpu.device);
+      return true;
+    } catch (error) {
+      await releaseIosWebGpuSessions();
+      throw error;
+    }
+  }
+
+  const IOS_ROI_WGSL = `
+struct Params {
+  num_rois: u32,
+  feat_h: u32,
+  feat_w: u32,
+  _pad: u32,
+};
+@group(0) @binding(0) var<storage, read> feat_packed: array<u32>;
+@group(0) @binding(1) var<storage, read> rois: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> pooled_out: array<f32>;
+@group(0) @binding(3) var<uniform> params: Params;
+fn read_feat_f16(idx: u32) -> f32 {
+  let pair = unpack2x16float(feat_packed[idx >> 1u]);
+  return select(pair.x, pair.y, (idx & 1u) != 0u);
+}
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let bin_idx = wid.x;
+  let box_idx = wid.y;
+  let c = lid.x;
+  if (box_idx >= params.num_rois || bin_idx >= 9u || c >= 256u) { return; }
+  let ph = bin_idx / 3u;
+  let pw = bin_idx % 3u;
+  let b = rois[box_idx];
+  let x1 = b.x;
+  let y1 = b.y;
+  let x2 = x1 + max(b.z, 1.0);
+  let y2 = y1 + max(b.w, 1.0);
+  let roi_start_w = x1 * 0.25 - 0.5;
+  let roi_start_h = y1 * 0.25 - 0.5;
+  let roi_end_w = x2 * 0.25 - 0.5;
+  let roi_end_h = y2 * 0.25 - 0.5;
+  let bin_size_h = (roi_end_h - roi_start_h) / 3.0;
+  let bin_size_w = (roi_end_w - roi_start_w) / 3.0;
+  let grid_h = clamp(i32(ceil(bin_size_h)), 1, 64);
+  let grid_w = clamp(i32(ceil(bin_size_w)), 1, 64);
+  let inv_count = 1.0 / f32(grid_h * grid_w);
+  let fh_i = i32(params.feat_h);
+  let fw_i = i32(params.feat_w);
+  let fh_f = f32(params.feat_h);
+  let fw_f = f32(params.feat_w);
+  let c_off = c * params.feat_h * params.feat_w;
+  var acc: f32 = 0.0;
+  for (var iy: i32 = 0; iy < grid_h; iy = iy + 1) {
+    let yy = roi_start_h + f32(ph) * bin_size_h + (f32(iy) + 0.5) * bin_size_h / f32(grid_h);
+    for (var ix: i32 = 0; ix < grid_w; ix = ix + 1) {
+      let xx = roi_start_w + f32(pw) * bin_size_w + (f32(ix) + 0.5) * bin_size_w / f32(grid_w);
+      if (yy < -1.0 || yy > fh_f || xx < -1.0 || xx > fw_f) { continue; }
+      var y = max(yy, 0.0);
+      var x = max(xx, 0.0);
+      var y_low = i32(floor(y));
+      var x_low = i32(floor(x));
+      var y_high: i32;
+      var x_high: i32;
+      if (y_low >= fh_i - 1) {
+        y_high = fh_i - 1;
+        y_low = fh_i - 1;
+        y = f32(y_low);
+      } else { y_high = y_low + 1; }
+      if (x_low >= fw_i - 1) {
+        x_high = fw_i - 1;
+        x_low = fw_i - 1;
+        x = f32(x_low);
+      } else { x_high = x_low + 1; }
+      let ly = y - f32(y_low);
+      let lx = x - f32(x_low);
+      let hy = 1.0 - ly;
+      let hx = 1.0 - lx;
+      let row_low = u32(y_low) * params.feat_w;
+      let row_high = u32(y_high) * params.feat_w;
+      let v00 = read_feat_f16(c_off + row_low + u32(x_low));
+      let v01 = read_feat_f16(c_off + row_low + u32(x_high));
+      let v10 = read_feat_f16(c_off + row_high + u32(x_low));
+      let v11 = read_feat_f16(c_off + row_high + u32(x_high));
+      acc = acc + (hy * hx) * v00 + (hy * lx) * v01 + (ly * hx) * v10 + (ly * lx) * v11;
+    }
+  }
+  pooled_out[(box_idx * 256u + c) * 9u + bin_idx] = acc * inv_count;
+}`;
+
+  async function runIosRoiAlign(featTensor, boxes, featH, featW, signal) {
+    const n = boxes.length;
+    if (n === 0) return new Float32Array(0);
+    if (!featTensor?.gpuBuffer || !iosWebGpu.device || !iosWebGpu.lostPromise) {
+      throw new Error('FP16 feat の GPU バッファを取得できませんでした');
+    }
+    const device = iosWebGpu.device;
+    const rois = new Float32Array(n * 4);
+    boxes.forEach((box, index) => {
+      rois[index * 4] = box.rx;
+      rois[index * 4 + 1] = box.ry;
+      rois[index * 4 + 2] = box.rw;
+      rois[index * 4 + 3] = box.rh;
+    });
+    const outputBytes = n * ROI_DIM * 4;
+    const storageBytes = Math.max(16, outputBytes);
+    const featBytes = 256 * featH * featW * 2;
+    const roiBuffer = device.createBuffer({ size: Math.max(16, rois.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const outputBuffer = device.createBuffer({ size: storageBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const paramBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const staging = device.createBuffer({ size: storageBytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    try {
+      device.queue.writeBuffer(roiBuffer, 0, rois);
+      device.queue.writeBuffer(paramBuffer, 0, new Uint32Array([n, featH, featW, 0]));
+      const module = device.createShaderModule({ code: IOS_ROI_WGSL });
+      const pipeline = iosWebGpu.roiPipeline ??= device.createComputePipeline({
+        layout: 'auto',
+        compute: { module, entryPoint: 'main' },
+      });
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: featTensor.gpuBuffer, offset: 0, size: featBytes } },
+          { binding: 1, resource: { buffer: roiBuffer } },
+          { binding: 2, resource: { buffer: outputBuffer } },
+          { binding: 3, resource: { buffer: paramBuffer } },
+        ],
+      });
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.dispatchWorkgroups(9, n, 1);
+      pass.end();
+      encoder.copyBufferToBuffer(outputBuffer, 0, staging, 0, outputBytes);
+      device.queue.submit([encoder.finish()]);
+      await raceWithDeviceLost(iosWebGpu.lostPromise, staging.mapAsync(GPUMapMode.READ));
+      checkAbort(signal);
+      return new Float32Array(staging.getMappedRange(0, outputBytes)).slice();
+    } finally {
+      try { staging.unmap(); } catch {}
+      roiBuffer.destroy();
+      outputBuffer.destroy();
+      paramBuffer.destroy();
+      staging.destroy();
+    }
+  }
+
+  async function runIosWebGpuDetection(prep, signal, operation) {
+    try {
+      const available = await withIosWebGpuLock(signal, async () => {
+      const started = performance.now();
+      await ensureIosWebGpuStage1(signal);
+      if (!iosWebGpu.sessions.head) return null;
+      writeIosWebGpuInflight('infer');
+      const imgTensor = new ortRuntime.Tensor('float32', prep.input.data, prep.input.dims);
+      const lost = iosWebGpu.lostPromise;
+      let enc1Out = null;
+      let enc2Out = null;
+      let headOut = null;
+      try {
+        let stageStarted = performance.now();
+        enc1Out = await raceWithDeviceLost(lost, iosWebGpu.sessions.enc1.run({ images: imgTensor }));
+        state.stageTimingsMs.enc1 = performance.now() - stageStarted;
+        await raceWithDeviceLost(lost, iosWebGpu.device.queue.onSubmittedWorkDone());
+        stageStarted = performance.now();
+        enc2Out = await raceWithDeviceLost(lost, iosWebGpu.sessions.enc2.run({ x2: enc1Out.x2 }));
+        state.stageTimingsMs.enc2 = performance.now() - stageStarted;
+        disposeTensor(enc1Out.x2);
+        enc1Out.x2 = null;
+        await raceWithDeviceLost(lost, iosWebGpu.device.queue.onSubmittedWorkDone());
+        stageStarted = performance.now();
+        headOut = await raceWithDeviceLost(lost, iosWebGpu.sessions.head.run({
+          c2: enc1Out.c2, c3: enc1Out.c3, c4: enc2Out.c4, c5: enc2Out.c5,
+        }));
+        state.stageTimingsMs.fpnHead = performance.now() - stageStarted;
+        disposeTensor(enc1Out.c2);
+        disposeTensor(enc1Out.c3);
+        disposeTensor(enc2Out.c4);
+        disposeTensor(enc2Out.c5);
+        enc1Out = null;
+        enc2Out = null;
+        const hmData = new Float32Array(await headOut.hm_logits.getData());
+        const whData = new Float32Array(await headOut.wh.getData());
+        const offData = new Float32Array(await headOut.off.getData());
+        const [, , featH, featW] = headOut.feat.dims;
+        const allCandidates = decodeCenterNetPeaks(
+          hmData, whData, offData, featH, featW, prep.newW, prep.newH, prep.scale,
+          MIN_SLIDER_THRESH, prep.origW, prep.origH
+        );
+        const roiStart = performance.now();
+        const allRoiPooled = await runIosRoiAlign(headOut.feat, allCandidates, featH, featW, signal);
+        const roiAllMs = performance.now() - roiStart;
+        operation.stages.det = 'completed';
+        state.stage1Provider = 'ios-webgpu-fp16-split3';
+        state.stageTimingsMs.roiAlign = roiAllMs;
+        state.backends.det = 'webgpu';
+        state.fallbackReasons.det = '';
+        return {
+          hmData, whData, offData, fh: featH, fw: featW, allCandidates, allRoiPooled,
+          detInferMs: performance.now() - started - roiAllMs, roiAllMs,
+        };
+      } finally {
+        disposeTensor(headOut?.hm_logits);
+        disposeTensor(headOut?.wh);
+        disposeTensor(headOut?.off);
+        disposeTensor(headOut?.feat);
+        disposeTensor(enc1Out?.c2);
+        disposeTensor(enc1Out?.c3);
+        disposeTensor(enc1Out?.x2);
+        disposeTensor(enc2Out?.c4);
+        disposeTensor(enc2Out?.c5);
+        disposeTensor(imgTensor);
+        clearIosWebGpuInflight();
+      }
+      });
+      if (available === null && iosWebGpu.lockReason) {
+        state.fallbackReasons.det = iosWebGpu.lockReason;
+      }
+      return available;
+    } catch (error) {
+      if (signal?.aborted || pageDisposed || isAbortError(error)) {
+        clearIosWebGpuInflight();
+        throw error;
+      }
+      const message = errorMessage(error);
+      await releaseIosWebGpuSessions();
+      if (!isDownloadError(error)) pinIosWebGpuWasm(message);
+      throw error;
+    }
+  }
+
+  async function withIosWebGpuLock(signal, operation) {
+    if (!navigator.locks) {
+      iosWebGpu.lockReason = IOS_WEBGPU_LOCK_UNAVAILABLE_REASON;
+      return null;
+    }
+    let acquired = false;
+    const result = await navigator.locks.request(IOS_WEBGPU_LOCK_NAME, { mode: 'exclusive', ifAvailable: true }, async (lock) => {
+      if (!lock) return null;
+      acquired = true;
+      return operation();
+    });
+    if (!acquired) {
+      iosWebGpu.lockReason = IOS_WEBGPU_OTHER_TAB_REASON;
+      return null;
+    }
+    iosWebGpu.lockReason = '';
+    return result;
   }
 
   function webGlAbortError() {
@@ -1763,7 +2305,14 @@
    * @param {Stage} key
    */
   async function createMobileSession(key, label, basePct, spanPct, signal) {
-    let reason = webGl.pinned ? webGl.pinNote
+    if (ENV.isIOS && ENV.iosWebgpuDefault && key !== 'det') {
+      const session = await createOrtWasmSessionFor(key, label, basePct, spanPct, signal, 'iOS WebGPU 経路の Stage 2/3 は WASM で実行します。');
+      state.backends[key] = 'wasm';
+      state.fallbackReasons[key] = '';
+      return session;
+    }
+    let reason = !ENV.allowWebGl ? (ENV.isIOS ? (ENV.iosWebgpuPinReason || IOS_WASM_REASON) : ENV.webGpuDisabledReason)
+      : webGl.pinned ? webGl.pinNote
       : (ENV.webGlDisabledReason || webGl.failureReason || webGl.stageBlocked[key]);
     if (!reason) {
       try {
@@ -2243,6 +2792,7 @@
   /** @param {boolean} reused @returns {Operation} */
   function beginOperation(reused) {
     state.operationId++;
+    state.stageTimingsMs = { enc1: null, enc2: null, fpnHead: null, roiAlign: null, charGnn: null, colTf: null };
     return {
       started: performance.now(), setupMs: 0, failedAttemptMs: 0, reused,
       stages: { det: reused ? 'reused' : 'skipped', charGnn: 'skipped', colTf: 'skipped' },
@@ -2302,6 +2852,7 @@
       const charHData = await copyAndDisposeOutput(signal, outputs, 'char_h');
       const nextLogitsData = await copyAndDisposeOutput(signal, outputs, 'next_logits');
       breakdown.charGnnMs = runMs + performance.now() - start;
+      state.stageTimingsMs.charGnn = breakdown.charGnnMs;
       return { charHData, nextLogitsData };
     });
     checkAbort(signal);
@@ -2341,6 +2892,7 @@
         const colTransData = await copyAndDisposeOutput(signal, outputs, 'col_trans_logits');
         const colOrderAData = await copyAndDisposeOutput(signal, outputs, 'col_order_a');
         breakdown.colTfMs = runMs + performance.now() - start;
+        state.stageTimingsMs.colTf = breakdown.colTfMs;
         return { colTransData, colOrderAData };
       });
       checkAbort(signal);
@@ -2539,7 +3091,12 @@
       webGpuFailureReason,
       webGl: webGlDiagnostics(),
       webGlGuardState: { pin: readWebGlPin().record, inflight: collectWebGlInflights().entries.map((e) => e.record) },
-      sessions: STAGES.filter((key) => state.sessions[key]),
+      sessions: [
+        ...STAGES.filter((key) => state.sessions[key]),
+        ...Object.keys(iosWebGpu.sessions)
+          .filter((key) => iosWebGpu.sessions[key])
+          .map((key) => `iosWebGpu:${key}`),
+      ],
     };
   }
 
@@ -2575,12 +3132,22 @@
     const tag = (key) => state.backends[key] === 'webgpu' ? 'GPU' : state.backends[key] === 'webgl' ? 'WebGL' : 'WASM';
     /** @param {Stage} key @param {number | null} ms */
     const stageTime = (key, ms) => ms == null ? '未実行' : `${Math.round(ms)} ms [${tag(key)}]`;
-    const detDetail = operation.reused ? '検出・RoI 再利用' : `検出 ${stageTime('det', page.detInferMs)}`;
+    const stage1Detail = state.stage1Provider === 'ios-webgpu-fp16-split3'
+      ? [
+          `enc1 ${state.stageTimingsMs.enc1 == null ? '未実行' : `${Math.round(state.stageTimingsMs.enc1)} ms [WebGPU]`}`,
+          `enc2 ${state.stageTimingsMs.enc2 == null ? '未実行' : `${Math.round(state.stageTimingsMs.enc2)} ms [WebGPU]`}`,
+          `FPN・Head ${state.stageTimingsMs.fpnHead == null ? '未実行' : `${Math.round(state.stageTimingsMs.fpnHead)} ms [WebGPU]`}`,
+        ].join(' / ')
+      : `検出 ${stageTime('det', page.detInferMs)}`;
+    const detDetail = operation.reused ? '検出・RoI 再利用' :
+      `${stage1Detail} / RoIAlign ${stageTime('det', state.stageTimingsMs.roiAlign ?? page.roiAllMs)}`;
     const roDetail = b ? `文字GNN ${stageTime('charGnn', b.charGnnMs)} / 列TF ${stageTime('colTf', b.colTfMs)}` : '読み順 未完';
     const retry = operation.failedAttemptMs > 0 ? ` / 退避前の試行 ${Math.round(operation.failedAttemptMs)} ms` : '';
     const setup = `取得・初期化 ${Math.round(operation.setupMs)} ms${retry}`;
     el.metricInferMs.title = `今回の経過 ${el.metricInferMs.textContent} / ${setup} / ${detDetail} / ${roDetail}`;
-    el.timingBreakdown.textContent = `内訳: ${detDetail} / ${setup} / 計算 ${computeMs === null ? '未完' : `${Math.round(computeMs)} ms`}`;
+    const inputDetail = `入力 ${page.newW}×${page.newH}px（パッド ${page.padW}×${page.padH}px）`;
+    el.timingBreakdown.textContent =
+      `内訳: ${inputDetail} / ${detDetail} / ${roDetail} / ${setup} / 計算 ${computeMs === null ? '未完' : `${Math.round(computeMs)} ms`}`;
     el.timingBreakdown.title = el.metricInferMs.title;
     el.metricTensor.textContent = `${page.padW}×${page.padH}`;
     const snapshot = {
@@ -2596,6 +3163,10 @@
       backends: { ...state.backends },
       fallbackReasons: { ...state.fallbackReasons },
       loadedOrtBundle: state.loadedOrtBundle,
+      stage1Provider: state.stage1Provider,
+      inputPadShape: state.inputPadShape ? [...state.inputPadShape] : null,
+      iosWebgpuPinnedWasm: iosWebGpu.pinned || ENV.iosWebgpuPinnedWasm,
+      stageTimingsMs: { ...state.stageTimingsMs },
       ...runtimeDiagnostics(),
       orderedBoxes: state.currentDetections.map(({ order, col, x, y, w, h, score }) => ({ order, col, x, y, w, h, score })),
       readingOrderAvailable: state.readingOrderAvailable,
@@ -2716,6 +3287,7 @@
     if (signal.aborted) return;
     state.isRunning = true;
     const operation = beginOperation(false);
+    state.stage1Provider = 'wasm';
     state.retryDetectionOnInput = true;
     state.hasError = false;
     el.rerunBtn.disabled = true;
@@ -2724,10 +3296,12 @@
 
     let prep = null;
     try {
-      await prepareStage('det', signal, operation);
+      const useIosWebGpu = Boolean(ENV.iosWebgpuDefault && !iosWebGpu.pinned);
+      if (!useIosWebGpu) await prepareStage('det', signal, operation);
       checkAbort(signal);
       updateBackendReadout();
-      const backendLabel = state.backends.det === 'webgpu' ? 'WebGPU'
+      const backendLabel = useIosWebGpu ? 'WebGPU (FP16 分割)'
+        : state.backends.det === 'webgpu' ? 'WebGPU'
         : state.backends.det === 'webgl' ? 'WebGL' : 'WASM (CPU)';
       showOverlay(
         `文字検出・読み順推定を実行しています（${backendLabel}）`,
@@ -2743,35 +3317,100 @@
       const tPre0 = performance.now();
       prep = preprocessImage(state.currentImage);
       const preprocessMs = performance.now() - tPre0;
+      state.inputPadShape = [prep.padH, prep.padW];
 
-      const detRes = await runSessionWithFallback(
-        'det', signal, operation,
-        { images: prep.input },
-        async (outputs, runMs) => {
-          const tRead0 = performance.now();
-          const [, , fh, fw] = outputs.hm_logits.dims;
-          const hmData = await copyAndDisposeOutput(signal, outputs, 'hm_logits');
-          const whData = await copyAndDisposeOutput(signal, outputs, 'wh');
-          const offData = await copyAndDisposeOutput(signal, outputs, 'off');
-          let featData = null;
-          let featTensor = null;
-          if (outputs.feat && RO) {
-            const isGpuFeat = outputs.feat.location === 'gpu-buffer';
-            featData = await outputs.feat.getData(); // GPU 読み戻しはガード内で実行し、特徴マップ自体は複製しない
-            checkAbort(signal);
-            if (isGpuFeat) {
-              disposeTensor(outputs.feat);
-              delete outputs.feat;
-            } else {
-              featTensor = outputs.feat;
-              delete outputs.feat;
-            }
+      let detRes;
+      if (useIosWebGpu) {
+        try {
+          detRes = await runIosWebGpuDetection(prep, signal, operation);
+        } catch (error) {
+          if (signal?.aborted || pageDisposed || isAbortError(error)) {
+            clearIosWebGpuInflight();
+            throw error;
           }
-          const detInferMs = runMs + performance.now() - tRead0;
-          return { hmData, whData, offData, fh, fw, featData, featTensor, detInferMs };
-        },
-        (res) => disposeTensor(res?.featTensor)
-      );
+          if (isDownloadError(error)) {
+            await releaseIosWebGpuSessions();
+            throw error;
+          }
+          console.warn('[kuzushiji-demo] iOS WebGPU failed, retrying the same image on WASM:', error);
+          await releaseIosWebGpuSessions();
+          state.sessions.det = await createOrtWasmSessionFor(
+            'det', MODEL_LOAD.det.label, MODEL_LOAD.det.basePct, MODEL_LOAD.det.spanPct, signal,
+            'iOS WebGPU エラーのため WASM で再試行します。'
+          );
+          state.backends.det = 'wasm';
+          state.fallbackReasons.det = `iOS WebGPU 推論時エラー: ${errorMessage(error)}`;
+          detRes = await runSessionWithFallback(
+            'det', signal, operation, { images: prep.input },
+            async (outputs, runMs) => {
+              const tRead0 = performance.now();
+              const [, , fh, fw] = outputs.hm_logits.dims;
+              const hmData = await copyAndDisposeOutput(signal, outputs, 'hm_logits');
+              const whData = await copyAndDisposeOutput(signal, outputs, 'wh');
+              const offData = await copyAndDisposeOutput(signal, outputs, 'off');
+              const featData = outputs.feat ? await copyAndDisposeOutput(signal, outputs, 'feat') : null;
+              const detInferMs = runMs + performance.now() - tRead0;
+              return { hmData, whData, offData, fh, fw, featData, featTensor: null, detInferMs };
+            }
+          );
+        }
+        if (!detRes) {
+          state.sessions.det = await createOrtWasmSessionFor(
+            'det', MODEL_LOAD.det.label, MODEL_LOAD.det.basePct, MODEL_LOAD.det.spanPct, signal,
+            'この端末では iOS WebGPU を利用できないため WASM で実行します。'
+          );
+          state.backends.det = 'wasm';
+          state.fallbackReasons.det = iosWebGpu.lockReason || '';
+          detRes = await runSessionWithFallback(
+            'det', signal, operation, { images: prep.input },
+            async (outputs, runMs) => {
+              const tRead0 = performance.now();
+              const [, , fh, fw] = outputs.hm_logits.dims;
+              const hmData = await copyAndDisposeOutput(signal, outputs, 'hm_logits');
+              const whData = await copyAndDisposeOutput(signal, outputs, 'wh');
+              const offData = await copyAndDisposeOutput(signal, outputs, 'off');
+              const featData = outputs.feat ? await copyAndDisposeOutput(signal, outputs, 'feat') : null;
+              const detInferMs = runMs + performance.now() - tRead0;
+              return { hmData, whData, offData, fh, fw, featData, featTensor: null, detInferMs };
+            }
+          );
+        }
+      } else {
+        detRes = await runSessionWithFallback(
+          'det', signal,
+          operation,
+          { images: prep.input },
+          async (outputs, runMs) => {
+            const tRead0 = performance.now();
+            const [, , fh, fw] = outputs.hm_logits.dims;
+            const hmData = await copyAndDisposeOutput(signal, outputs, 'hm_logits');
+            const whData = await copyAndDisposeOutput(signal, outputs, 'wh');
+            const offData = await copyAndDisposeOutput(signal, outputs, 'off');
+            let featData = null;
+            let featTensor = null;
+            if (outputs.feat && RO) {
+              const isGpuFeat = outputs.feat.location === 'gpu-buffer';
+              featData = await outputs.feat.getData();
+              checkAbort(signal);
+              if (isGpuFeat) {
+                disposeTensor(outputs.feat);
+                delete outputs.feat;
+              } else {
+                featTensor = outputs.feat;
+                delete outputs.feat;
+              }
+            }
+            const detInferMs = runMs + performance.now() - tRead0;
+            return { hmData, whData, offData, fh, fw, featData, featTensor, detInferMs };
+          },
+          (res) => disposeTensor(res?.featTensor)
+        );
+      }
+      state.stage1Provider = state.stage1Provider === 'ios-webgpu-fp16-split3'
+        ? state.stage1Provider
+        : state.backends.det === 'webgpu'
+          ? 'webgpu'
+          : state.backends.det === 'webgl' ? 'webgl' : 'wasm';
       prep.input = null;
 
       let allCandidates;
@@ -2780,19 +3419,12 @@
       const detInferMs = detRes.detInferMs;
       try {
         checkAbort(signal);
-        allCandidates = decodeCenterNetPeaks(
-          detRes.hmData,
-          detRes.whData,
-          detRes.offData,
-          detRes.fh,
-          detRes.fw,
-          prep.newW,
-          prep.newH,
-          prep.scale,
-          MIN_SLIDER_THRESH,
-          prep.origW,
-          prep.origH
-        );
+        allCandidates = detRes.allCandidates || decodeCenterNetPeaks(
+            detRes.hmData, detRes.whData, detRes.offData, detRes.fh, detRes.fw,
+            prep.newW, prep.newH, prep.scale, MIN_SLIDER_THRESH, prep.origW, prep.origH
+          );
+        allRoiPooled = detRes.allRoiPooled || allRoiPooled;
+        roiAllMs = detRes.roiAllMs || roiAllMs;
         if (detRes.featData && RO && allCandidates.length > 0) {
           showOverlay('文字特徴（RoIAlign）と読み順 GNN を実行しています', `候補 ${allCandidates.length} 字の特徴を抽出中...`);
           await new Promise((resolve) => setTimeout(resolve, 16));
@@ -3304,6 +3936,7 @@
     el.toggleScores.addEventListener('change', renderCanvas);
     el.rerunBtn.addEventListener('click', () => runInferenceOnCurrentImage());
     el.webglRetryBtn.addEventListener('click', retryWebGlFromPin);
+    el.webgpuRetryBtn.addEventListener('click', retryIosWebGpuFromPin);
     compactLandscapeQuery?.addEventListener?.('change', () => {
       if (!state.hasError && !state.isRunning && !state.roRunning && state.result) {
         updateBackendReadout();
@@ -3346,6 +3979,7 @@
   }
 
   window.addEventListener('pagehide', (event) => {
+    clearIosWebGpuInflight();
     state.pendingRoThresh = null;
     restoreAppliedThreshold();
     pageLifetime.abort(new DOMException('ページを離れました', 'AbortError'));
@@ -3370,6 +4004,7 @@
       state.sessions[key] = null;
       return releaseSession(session);
     });
+    releases.push(releaseIosWebGpuSessions());
     void Promise.all(releases).then(destroyWebGpuDevice);
   });
   window.addEventListener('pageshow', (event) => {
@@ -3404,18 +4039,20 @@
   bindEvents();
   document.getElementById('specReading').textContent =
     `RoIAlign (3×3)・k-NN (k=${KNN_K}) グラフ構築・文字チェイン復号・列ビーム探索 (beam=${BEAM_WIDTH})`;
-  document.getElementById('specDetection').textContent =
-    `長辺 ${LONG_SIDE}px（モバイルは 1280px）・${PAD_DIVISOR} の倍数パディング・上限 ${DET_MAX_OBJS} 字・NMS IoU ${DET_NMS_IOU}`;
   showOverlay(el.overlayTitle.textContent, el.overlayDetail.textContent);
   const startupSignal = imagePageSignal();
   window.KuzushijiImageIngress = { isBusy: isImageBusy, loadBlob: loadIngressBlob, hasImage: () => Boolean(state.currentImage) };
   const ENV = await detectRuntimeEnv();
   if (pageDisposed) return;
+  document.getElementById('specDetection').textContent =
+    `長辺 ${ENV.detLongSide}px・${PAD_DIVISOR} の倍数パディング・上限 ${DET_MAX_OBJS} 字・NMS IoU ${DET_NMS_IOU}`;
   window.__KUZUSHIJI_RUNTIME_ENV__ = Object.freeze({ ...ENV });
   webGl.pinned = ENV.webGlPinnedWasm;
   webGl.pinId = ENV.webGlPinnedId;
   webGl.pinTs = ENV.webGlPinnedTs;
   webGl.pinNote = ENV.webGlDisabledReason;
+  iosWebGpu.pinned = ENV.iosWebgpuPinnedWasm;
+  iosWebGpu.pinReason = ENV.iosWebgpuPinReason || '';
   window.__KUZUSHIJI_RUNTIME_STATE__ = currentRuntime;
   ingressReady = true;
   if (pageLifetime.signal.aborted) return;

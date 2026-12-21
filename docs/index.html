@@ -7,7 +7,7 @@
   <title>くずし字文字検出・読み順推定デモ | kuzushiji-det-gnn v0.1.0</title>
   <meta
     name="description"
-    content="kuzushiji-det-gnn v0.1.0 の文字検出および 2 階層 GNN 読み順推定をブラウザ内で推論する静的デモページ。iPhone・iPad は WASM、Android は WebGL 2、デスクトップは WebGPU を標準で使用します。"
+    content="kuzushiji-det-gnn v0.1.0 の文字検出および 2 階層 GNN 読み順推定をブラウザ内で推論する静的デモページ。iPhone・iPad は FP16 分割 WebGPU と WASM、Android は WebGL 2、デスクトップは WebGPU を使用します。"
   />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -418,7 +418,7 @@
         <div class="stage-overlay" id="stageOverlay" aria-live="polite">
           <div class="overlay-panel">
             <p class="overlay-title" id="overlayTitle">実行環境を確認しています</p>
-            <p class="overlay-detail" id="overlayDetail">初回推論時にモデルを取得します（方式ごとに約 69 MB、実行環境や方式切替時の追加取得を除く）。</p>
+            <p class="overlay-detail" id="overlayDetail">初回推論時にモデルを取得します。iPhone・iPad の WebGPU 経路では Stage 1 を FP16 3 分割で実行します。</p>
             <p id="waitingInput" class="overlay-detail" hidden></p>
             <button type="button" id="cancelImage" class="secondary-btn" hidden>画像の読み込みを中止</button>
             <div class="progress-track" id="progressTrack">
@@ -476,7 +476,7 @@
       <dl class="spec-list">
         <div class="spec-row">
           <dt>検出部（Stage 1）</dt>
-          <dd>ConvNeXt-Small + FPN P2 + CenterNet（重み INT8 / ONNX 54.1 MB・TF.js 54.2 MB）</dd>
+          <dd>ConvNeXt-Small + FPN P2 + CenterNet（iPhone・iPad は FP16 ONNX 3 分割、WASM フォールバックは INT8 ONNX）</dd>
         </div>
         <div class="spec-row">
           <dt>読み順部（Stage 2 &amp; 3）</dt>
@@ -484,7 +484,7 @@
         </div>
         <div class="spec-row">
           <dt>実行環境</dt>
-          <dd>iPhone・iPad は WASM（CPU）が既定です。WebGL 2 を試すには URL の末尾に <code>?webgl=1</code> を付けます。Android は WebGL 2（TensorFlow.js 4.22.0・FP32）、デスクトップは WebGPU が既定です。GPU を利用できない場合は ONNX Runtime Web の WASM に切り替えます。</dd>
+          <dd>iPhone・iPad は Stage 1 を FP16 3 分割 WebGPU と WGSL RoIAlign で試行し、Stage 2・3 は WASM で実行します。未対応・別タブ実行中・異常終了時は安全に WASM へ切り替えます。WebGPU を再試行するにはボタンを押してください。WebGL 2 の比較試験は URL の末尾に <code>?webgl=1</code> を付けます。Android は WebGL 2（TensorFlow.js 4.22.0・FP32）、デスクトップは WebGPU が既定です。</dd>
         </div>
         <div class="spec-row">
           <dt>JS 処理（端末内）</dt>
