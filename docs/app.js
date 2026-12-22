@@ -1437,14 +1437,18 @@
         url: MODEL_URLS.detEnc1,
         label: '検出エンコーダ 1',
         layout: 'NHWC',
-        outputLocation: { c2: 'gpu-buffer', c3: 'gpu-buffer', x2: 'gpu-buffer' },
+        // ORT 1.32 dev on iOS cannot reliably feed an ORT-created gpu-buffer
+        // output into another session created with the page-supplied GPUDevice.
+        // Keep split-session boundaries CPU-visible and reserve GPU ownership
+        // for the final feature map consumed directly by WGSL RoIAlign.
+        outputLocation: { c2: 'cpu', c3: 'cpu', x2: 'cpu' },
       },
       {
         key: 'enc2',
         url: MODEL_URLS.detEnc2,
         label: '検出エンコーダ 2',
         layout: 'NHWC',
-        outputLocation: { c4: 'gpu-buffer', c5: 'gpu-buffer' },
+        outputLocation: { c4: 'cpu', c5: 'cpu' },
       },
       {
         key: 'head',
