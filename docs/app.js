@@ -195,8 +195,16 @@
   }
 
   function clearIosWebGpuInflight() {
-    localStorage.removeItem(IOS_WEBGPU_INFLIGHT_KEY);
-    sessionStorage.removeItem(IOS_WEBGPU_INFLIGHT_KEY);
+    try {
+      localStorage.removeItem(IOS_WEBGPU_INFLIGHT_KEY);
+    } catch {
+      // pagehide 中に storage が blocked でも離脱処理を中断しない。
+    }
+    try {
+      sessionStorage.removeItem(IOS_WEBGPU_INFLIGHT_KEY);
+    } catch {
+      // localStorage と独立して sessionStorage の拒否も吸収する。
+    }
   }
 
   function pinIosWebGpuWasm(reason) {
